@@ -1,4 +1,5 @@
 pub mod apk;
+pub mod app_meta;
 pub mod capture;
 pub mod cleaner;
 pub mod ddms;

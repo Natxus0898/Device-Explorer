@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -12,6 +13,8 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Cpu,
+  Eye,
   FolderOpen,
   HardDrive,
   History,
@@ -25,6 +28,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Terminal,
   Trash2,
@@ -38,15 +42,24 @@ import { useExplorerStore } from "../store/useExplorerStore";
 import type {
   AppCleanerEntry,
   AppCleanerScanResponse,
+  AppPreviewInfo,
   CleanerAction,
   CleanerActionItemResult,
   CleanerBatchItem,
+  CleanerBatchProgressEvent,
   InstallSource,
   SafetyTier,
 } from "../types";
 import { DockEmptyState } from "./ui/DockPrimitives";
 
 const cleanerScanCache = new Map<string, AppCleanerScanResponse>();
+const appPreviewCache = new Map<string, AppPreviewInfo>();
+const appPeekCache = new Map<string, string>();
+const appPreviewInFlight = new Set<string>();
+
+function cacheKey(serial: string, pkg: string): string {
+  return `${serial}|${pkg}`;
+}
 
 export interface AppCleanerViewProps {
   serial: string;
@@ -60,7 +73,8 @@ type BucketId =
   | "bloat"
   | "sideloaded"
   | "disabled"
-  | "all_user";
+  | "all_user"
+  | "internal_modules";
 
 interface BucketDef {
   id: BucketId;
@@ -97,6 +111,24 @@ interface SessionHistoryItem {
   backupPaths: string[];
   timestampMs: number;
   restored?: boolean;
+}
+
+type BatchItemLiveStatus = {
+  status: "pending" | "running" | "ok" | "error";
+  message?: string;
+};
+
+interface CleanupOverlayState {
+  items: QueuedCleanerItem[];
+  completed: number;
+  total: number;
+  currentPkg: string | null;
+  itemStatus: Record<string, BatchItemLiveStatus>;
+  startedAtMs: number;
+  elapsedMs: number;
+  finished: boolean;
+  okCount: number;
+  failCount: number;
 }
 
 const AVATAR_PALETTES = [
@@ -136,6 +168,31 @@ function getMonogram(displayName: string, packageName: string): string {
   }
   const tail = packageName.split(".").pop() || packageName;
   return tail.slice(0, 2).toUpperCase();
+}
+
+function formatDumpsysDate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const datePart = trimmed.split(" ")[0];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
+    const parsed = new Date(`${datePart}T00:00:00`);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toLocaleDateString(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+      });
+    }
+  }
+  return trimmed.slice(0, 16);
+}
+
+function formatVersionBadge(versionName: string | null | undefined): string | null {
+  if (!versionName) return null;
+  const v = versionName.trim();
+  if (!v) return null;
+  return v.startsWith("v") || v.startsWith("V") ? v : `v${v}`;
 }
 
 function formatInstallSource(src: InstallSource): { label: string; tone: string } {
@@ -227,6 +284,57 @@ const BUCKET_ACCENT_STYLES: Record<
   slate: { iconWrap: "bg-slate-500/12 text-slate-600 dark:text-slate-300 border-slate-500/20", badge: "text-slate-600 dark:text-slate-300", borderHover: "hover:border-slate-400 dark:hover:border-slate-600" },
 };
 
+interface AppIconBadgeProps {
+  packageName: string;
+  displayName: string;
+  iconDataUrl?: string | null;
+  size?: "sm" | "md" | "lg";
+}
+
+const AppIconBadge: React.FC<AppIconBadgeProps> = ({
+  packageName,
+  displayName,
+  iconDataUrl,
+  size = "md",
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [iconDataUrl, packageName]);
+
+  const sizeClasses =
+    size === "lg"
+      ? "w-16 h-16 rounded-2xl text-xl"
+      : size === "sm"
+      ? "w-7 h-7 rounded-lg text-[10px]"
+      : "w-11 h-11 rounded-xl text-sm";
+
+  if (iconDataUrl && !imgFailed) {
+    return (
+      <div
+        className={`${sizeClasses} bg-zinc-100/90 dark:bg-zinc-800/80 border border-zinc-200/90 dark:border-zinc-700/80 p-1 flex items-center justify-center shrink-0 overflow-hidden shadow-xs select-none`}
+      >
+        <img
+          src={iconDataUrl}
+          alt={displayName}
+          draggable={false}
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-contain rounded-[inherit]"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClasses} border font-bold flex items-center justify-center shrink-0 select-none ${getAvatarClass(packageName)}`}
+    >
+      {getMonogram(displayName, packageName)}
+    </div>
+  );
+};
+
 export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   serial,
   serialUseRoot,
@@ -255,14 +363,64 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const [launchingPkg, setLaunchingPkg] = useState<string | null>(null);
   const [copiedPkg, setCopiedPkg] = useState<string | null>(null);
 
+  const [previews, setPreviews] = useState<Record<string, AppPreviewInfo>>({});
+  const [peekScreens, setPeekScreens] = useState<Record<string, string>>({});
+  const [peekingPkg, setPeekingPkg] = useState<string | null>(null);
+
   const [queue, setQueue] = useState<QueuedCleanerItem[]>([]);
   const [sheetMode, setSheetMode] = useState<"none" | "review" | "history">("none");
   const [backupBeforeUninstall, setBackupBeforeUninstall] = useState(false);
   const [backupDir, setBackupDir] = useState<string | null>(null);
   const [executing, setExecuting] = useState(false);
   const [batchResults, setBatchResults] = useState<Record<string, CleanerActionItemResult>>({});
+  const [overlayState, setOverlayState] = useState<CleanupOverlayState | null>(null);
   const [sessionHistory, setSessionHistory] = useState<SessionHistoryItem[]>([]);
   const [restoringPkg, setRestoringPkg] = useState<string | null>(null);
+
+  const dismissTimerRef = useRef<number | null>(null);
+
+  const getPreview = useCallback(
+    (pkg: string): AppPreviewInfo | undefined => {
+      if (previews[pkg]) return previews[pkg];
+      if (!serial) return undefined;
+      return appPreviewCache.get(cacheKey(serial, pkg));
+    },
+    [previews, serial]
+  );
+
+  const getAppName = useCallback(
+    (app: Pick<AppCleanerEntry, "packageName" | "displayName">): string => {
+      return getPreview(app.packageName)?.appName || app.displayName;
+    },
+    [getPreview]
+  );
+
+  const ensurePreview = useCallback(
+    (app: AppCleanerEntry) => {
+      if (!serial) return;
+      const key = cacheKey(serial, app.packageName);
+      const cached = appPreviewCache.get(key);
+      if (cached) {
+        setPreviews((prev) => (prev[app.packageName] ? prev : { ...prev, [app.packageName]: cached }));
+        return;
+      }
+      if (appPreviewInFlight.has(key)) return;
+      appPreviewInFlight.add(key);
+      void api
+        .cleanerGetAppPreview(serial, app.packageName, app.apkPath)
+        .then((info) => {
+          appPreviewCache.set(key, info);
+          setPreviews((prev) => ({ ...prev, [app.packageName]: info }));
+        })
+        .catch(() => {
+          // Gracefully ignore preview fetch errors; monogram & fallback displayName remain
+        })
+        .finally(() => {
+          appPreviewInFlight.delete(key);
+        });
+    },
+    [serial]
+  );
 
   const runScan = useCallback(
     async (targetSerial: string, forceRefresh = false) => {
@@ -293,6 +451,10 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   );
 
   useEffect(() => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
     setView("buckets");
     setActiveBucketId(null);
     setDeckApps([]);
@@ -301,12 +463,32 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     setQueue([]);
     setSheetMode("none");
     setBatchResults({});
+    setOverlayState(null);
     setSessionHistory([]);
     setScanError(null);
+    setPeekingPkg(null);
+
     if (!serial) {
       setScan(null);
+      setPreviews({});
+      setPeekScreens({});
       return;
     }
+
+    // Hydrate cached previews and peek screenshots for this serial
+    const hydratedPreviews: Record<string, AppPreviewInfo> = {};
+    const prefix = `${serial}|`;
+    for (const [k, v] of appPreviewCache.entries()) {
+      if (k.startsWith(prefix)) hydratedPreviews[k.slice(prefix.length)] = v;
+    }
+    setPreviews(hydratedPreviews);
+
+    const hydratedPeeks: Record<string, string> = {};
+    for (const [k, v] of appPeekCache.entries()) {
+      if (k.startsWith(prefix)) hydratedPeeks[k.slice(prefix.length)] = v;
+    }
+    setPeekScreens(hydratedPeeks);
+
     const cached = cleanerScanCache.get(serial);
     if (cached) {
       setScan(cached);
@@ -316,14 +498,55 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     }
   }, [serial, runScan]);
 
-  const { buckets, removedSystemApps, heroStats } = useMemo(() => {
+  useEffect(() => {
+    return () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Prefetch preview for current card + next 3 cards in the Triage Deck
+  useEffect(() => {
+    if (view !== "deck" || !serial || deckApps.length === 0) return;
+    const end = Math.min(deckApps.length, deckIndex + 4);
+    for (let i = deckIndex; i < end; i++) {
+      const target = deckApps[i];
+      if (target) ensurePreview(target);
+    }
+  }, [view, serial, deckApps, deckIndex, ensurePreview]);
+
+  // Ensure previews for queued items when opening Review sheet
+  useEffect(() => {
+    if (sheetMode !== "review" || !serial) return;
+    for (const item of queue) {
+      ensurePreview(item.app);
+    }
+  }, [sheetMode, serial, queue, ensurePreview]);
+
+  // Live elapsed timer for full-window cleanup progress overlay
+  useEffect(() => {
+    if (!executing) return;
+    const id = window.setInterval(() => {
+      setOverlayState((prev) =>
+        prev && !prev.finished
+          ? { ...prev, elapsedMs: Date.now() - prev.startedAtMs }
+          : prev
+      );
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [executing]);
+
+  const { buckets, internalModulesBucket, removedSystemApps, heroStats } = useMemo(() => {
     const apps = scan?.apps ?? [];
     const nowSec = Math.floor(Date.now() / 1000);
     const thirtyDaysSec = 30 * 86400;
 
     const installed = apps.filter((a) => !a.isUninstalledForUser);
+
+    // Normal launchable user apps (excludes language packs, plugins & internal OEM modules)
     const installedUser = installed
-      .filter((a) => !a.isSystem)
+      .filter((a) => !a.isSystem && a.hasLauncher && !a.isInternalModule)
       .sort((a, b) => b.totalBytes - a.totalBytes);
 
     const unusedApps = installedUser
@@ -334,7 +557,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     const hogsApps = bigApps.length > 0 ? bigApps : installedUser.slice(0, 15);
 
     const bloatApps = installed
-      .filter((a) => a.safetyTier === "recommended_bloat")
+      .filter((a) => a.safetyTier === "recommended_bloat" && !a.isInternalModule)
       .sort((a, b) => b.totalBytes - a.totalBytes);
 
     const sideloadedApps = installedUser
@@ -343,6 +566,10 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
 
     const disabledApps = installed
       .filter((a) => a.isDisabled)
+      .sort((a, b) => b.totalBytes - a.totalBytes);
+
+    const internalModules = installed
+      .filter((a) => a.isInternalModule || (!a.isSystem && !a.hasLauncher))
       .sort((a, b) => b.totalBytes - a.totalBytes);
 
     const removedSys = apps
@@ -401,7 +628,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
       {
         id: "all_user",
         title: "All User Apps",
-        description: "Every installed third-party app sorted largest first",
+        description: "Every launchable third-party app sorted largest first",
         accent: "slate",
         icon: Package,
         apps: installedUser,
@@ -409,8 +636,21 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
       },
     ];
 
+    const internalBucket: BucketDef = {
+      id: "internal_modules",
+      title: "Language Packs & OEM Modules",
+      description: "Non-launchable voice packs, plugins & OEM stack modules — keep unless sure",
+      accent: "amber",
+      icon: Cpu,
+      apps: internalModules,
+      totalBytes: sumBytes(internalModules),
+    };
+
+    // Hero reclaimable footprint counts normal user apps + safe bloatware (not language packs / internal OEM stack modules)
     const reclaimable = installed.filter(
-      (a) => !a.isSystem || a.safetyTier === "recommended_bloat"
+      (a) =>
+        (!a.isSystem && a.hasLauncher && !a.isInternalModule) ||
+        (a.safetyTier === "recommended_bloat" && !a.isInternalModule)
     );
     const apkBytes = reclaimable.reduce((acc, a) => acc + a.apkBytes, 0);
     const dataBytes = reclaimable.reduce((acc, a) => acc + a.dataBytes, 0);
@@ -419,6 +659,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
 
     return {
       buckets: defs,
+      internalModulesBucket: internalBucket,
       removedSystemApps: removedSys,
       heroStats: {
         reclaimableCount: reclaimable.length,
@@ -432,10 +673,10 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     };
   }, [scan]);
 
-  const activeBucket = useMemo(
-    () => buckets.find((b) => b.id === activeBucketId) ?? null,
-    [buckets, activeBucketId]
-  );
+  const activeBucket = useMemo(() => {
+    if (activeBucketId === "internal_modules") return internalModulesBucket;
+    return buckets.find((b) => b.id === activeBucketId) ?? null;
+  }, [buckets, internalModulesBucket, activeBucketId]);
 
   const queuedTotalBytes = useMemo(
     () => queue.reduce((acc, item) => acc + item.app.totalBytes, 0),
@@ -479,12 +720,13 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     (decision: DecisionKind) => {
       const card = deckApps[deckIndex];
       if (!card) return;
+      const resolvedName = getAppName(card);
       if ((decision === "uninstall" || decision === "disable") && card.safetyTier === "protected") {
-        addToast("info", `${card.displayName} is a protected core package`);
+        addToast("info", `${resolvedName} is a protected core package`);
         return;
       }
       if (decision === "disable" && card.isDisabled) {
-        addToast("info", `${card.displayName} is already disabled`);
+        addToast("info", `${resolvedName} is already disabled`);
         return;
       }
 
@@ -505,7 +747,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
 
       setDeckIndex((idx) => idx + 1);
     },
-    [deckApps, deckIndex, queueByPkg, addToast]
+    [deckApps, deckIndex, queueByPkg, addToast, getAppName]
   );
 
   const handleUndo = useCallback(() => {
@@ -520,7 +762,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   }, [undoStack]);
 
   useEffect(() => {
-    if (view !== "deck" || sheetMode !== "none") return;
+    if (view !== "deck" || sheetMode !== "none" || overlayState !== null || executing) return;
     if (commandPaletteOpen || confirmModalOpen || aboutModalOpen) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -560,18 +802,43 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [view, sheetMode, commandPaletteOpen, confirmModalOpen, aboutModalOpen, currentCard, handleDecision, handleUndo]);
+  }, [
+    view,
+    sheetMode,
+    overlayState,
+    executing,
+    commandPaletteOpen,
+    confirmModalOpen,
+    aboutModalOpen,
+    currentCard,
+    handleDecision,
+    handleUndo,
+  ]);
 
   const handleLaunchApp = async (app: AppCleanerEntry) => {
     if (!serial || launchingPkg) return;
     setLaunchingPkg(app.packageName);
     try {
       await api.packageAction(serial, app.packageName, "launch");
-      addToast("success", `Launched ${app.displayName} on device`);
+      addToast("success", `Launched ${getAppName(app)} on device`);
     } catch (err) {
       addToast("error", `Launch failed: ${String(err)}`);
     } finally {
       setLaunchingPkg(null);
+    }
+  };
+
+  const handlePeekScreen = async (app: AppCleanerEntry) => {
+    if (!serial || peekingPkg) return;
+    setPeekingPkg(app.packageName);
+    try {
+      const dataUrl = await api.cleanerPeekAppScreen(serial, app.packageName);
+      appPeekCache.set(cacheKey(serial, app.packageName), dataUrl);
+      setPeekScreens((prev) => ({ ...prev, [app.packageName]: dataUrl }));
+    } catch (err) {
+      addToast("error", `Screen peek failed: ${String(err)}`);
+    } finally {
+      setPeekingPkg((cur) => (cur === app.packageName ? null : cur));
     }
   };
 
@@ -616,34 +883,90 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const handleExecuteCleanup = async () => {
     if (!serial || queue.length === 0 || executing) return;
     const effectiveBackupDir = backupBeforeUninstall ? backupDir : null;
-    const items: CleanerBatchItem[] = queue.map((q) => ({
+    const snapshotQueue = [...queue];
+    const items: CleanerBatchItem[] = snapshotQueue.map((q) => ({
       packageName: q.app.packageName,
       action: q.action,
       isSystem: q.app.isSystem,
       isUninstalledForUser: q.app.isUninstalledForUser,
     }));
 
+    const initialStatus: Record<string, BatchItemLiveStatus> = {};
+    for (let i = 0; i < snapshotQueue.length; i++) {
+      initialStatus[snapshotQueue[i].app.packageName] = {
+        status: i === 0 ? "running" : "pending",
+      };
+    }
+
+    const startedAtMs = Date.now();
+    setSheetMode("none");
     setExecuting(true);
     setBatchResults({});
+    setOverlayState({
+      items: snapshotQueue,
+      completed: 0,
+      total: snapshotQueue.length,
+      currentPkg: snapshotQueue[0]?.app.packageName ?? null,
+      itemStatus: initialStatus,
+      startedAtMs,
+      elapsedMs: 0,
+      finished: false,
+      okCount: 0,
+      failCount: 0,
+    });
+
+    let unlisten: (() => void) | null = null;
     try {
+      unlisten = await api.onCleanerBatchProgress((ev: CleanerBatchProgressEvent) => {
+        if (ev.serial !== serial) return;
+        setOverlayState((prev) => {
+          if (!prev) return prev;
+          const nextStatus = { ...prev.itemStatus };
+          if (ev.phase === "running") {
+            nextStatus[ev.packageName] = { status: "running" };
+          } else {
+            nextStatus[ev.packageName] = {
+              status: ev.ok ? "ok" : "error",
+              message: ev.message,
+            };
+          }
+          return {
+            ...prev,
+            completed: ev.completed,
+            total: ev.total || prev.total,
+            currentPkg: ev.phase === "running" ? ev.packageName : prev.currentPkg,
+            itemStatus: nextStatus,
+            elapsedMs: Date.now() - prev.startedAtMs,
+          };
+        });
+      });
+
       const results = await api.cleanerExecuteBatch(serial, items, effectiveBackupDir);
       const resultMap: Record<string, CleanerActionItemResult> = {};
+      const succeededActions = new Map<string, CleanerBatchItem>();
       const succeededPkgs = new Set<string>();
       const newHistory: SessionHistoryItem[] = [];
+      const finalStatus: Record<string, BatchItemLiveStatus> = { ...initialStatus };
       let okCount = 0;
       let failCount = 0;
 
       for (const r of results) {
         resultMap[r.packageName] = r;
+        finalStatus[r.packageName] = {
+          status: r.ok ? "ok" : "error",
+          message: r.message,
+        };
         if (r.ok) {
           okCount++;
           succeededPkgs.add(r.packageName);
-          const qItem = queue.find((q) => q.app.packageName === r.packageName);
+          const batchItem = items.find((it) => it.packageName === r.packageName);
+          if (batchItem) succeededActions.set(r.packageName, batchItem);
+          const qItem = snapshotQueue.find((q) => q.app.packageName === r.packageName);
           if (qItem) {
             newHistory.push({
               id: `${Date.now()}_${r.packageName}`,
               packageName: qItem.app.packageName,
-              displayName: qItem.app.displayName,
+              displayName: getAppName(qItem.app),
               action: r.action,
               isSystem: qItem.app.isSystem,
               isUninstalledForUser: qItem.app.isSystem && r.action === "uninstall",
@@ -657,6 +980,43 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
         }
       }
 
+      // Instantaneous 0 ms optimistic update to scan, cache, deckApps, history & queue
+      if (succeededActions.size > 0) {
+        setScan((prev) => {
+          if (!prev) return prev;
+          const nextApps: AppCleanerEntry[] = [];
+          for (const app of prev.apps) {
+            const act = succeededActions.get(app.packageName);
+            if (!act) {
+              nextApps.push(app);
+              continue;
+            }
+            if (act.action === "uninstall" && !app.isSystem) {
+              // Removed completely from device
+              continue;
+            }
+            if (act.action === "uninstall" && app.isSystem) {
+              nextApps.push({ ...app, isUninstalledForUser: true });
+              continue;
+            }
+            if (act.action === "disable") {
+              nextApps.push({ ...app, isDisabled: true });
+              continue;
+            }
+            nextApps.push(app);
+          }
+          const updated: AppCleanerScanResponse = { ...prev, apps: nextApps };
+          cleanerScanCache.set(serial, updated);
+          return updated;
+        });
+
+        setDeckApps((prevDeck) => {
+          const filtered = prevDeck.filter((a) => !succeededPkgs.has(a.packageName));
+          setDeckIndex((prevIdx) => Math.min(prevIdx, filtered.length));
+          return filtered;
+        });
+      }
+
       setBatchResults(resultMap);
       if (newHistory.length > 0) {
         setSessionHistory((prev) => [...newHistory, ...prev]);
@@ -665,17 +1025,37 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
         setQueue((prev) => prev.filter((q) => !succeededPkgs.has(q.app.packageName)));
       }
 
+      // Non-blocking notification to parent so package list refreshes in background
+      window.setTimeout(() => onPackagesMutated(), 0);
+
+      const finalElapsed = Date.now() - startedAtMs;
+      setOverlayState({
+        items: snapshotQueue,
+        completed: snapshotQueue.length,
+        total: snapshotQueue.length,
+        currentPkg: null,
+        itemStatus: finalStatus,
+        startedAtMs,
+        elapsedMs: finalElapsed,
+        finished: true,
+        okCount,
+        failCount,
+      });
+
       if (failCount === 0) {
-        addToast("success", `Cleaned ${okCount} app${okCount === 1 ? "" : "s"}`);
+        dismissTimerRef.current = window.setTimeout(() => {
+          setOverlayState(null);
+          dismissTimerRef.current = null;
+          addToast("success", `Cleaned ${okCount} app${okCount === 1 ? "" : "s"}`);
+        }, 450);
       } else {
         addToast("info", `Cleanup finished: ${okCount} succeeded, ${failCount} failed`);
       }
-
-      await runScan(serial, true);
-      onPackagesMutated();
     } catch (err) {
       addToast("error", `Batch cleanup failed: ${String(err)}`);
+      setOverlayState(null);
     } finally {
+      if (unlisten) unlisten();
       setExecuting(false);
     }
   };
@@ -768,6 +1148,11 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const cachePct = (heroStats.cacheBytes / heroTotal) * 100;
   const showStickyBar = queue.length > 0 || sessionHistory.length > 0;
   const historyBadgeCount = sessionHistory.length + removedSystemApps.length;
+  const hasSecondaryCards =
+    internalModulesBucket.apps.length > 0 || removedSystemApps.length > 0;
+
+  const currentPreview = currentCard ? getPreview(currentCard.packageName) : undefined;
+  const currentPeekUrl = currentCard ? peekScreens[currentCard.packageName] : undefined;
 
   return (
     <div className="relative flex-1 min-h-0 flex flex-col bg-zinc-50 dark:bg-[#0e0e12] overflow-hidden">
@@ -877,30 +1262,71 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
                 </button>
               );
             })}
-
-            {removedSystemApps.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setSheetMode("history")}
-                className="group text-left rounded-xl p-3 bg-sky-500/[0.04] dark:bg-sky-500/[0.06] border border-sky-500/25 hover:border-sky-500/50 transition-all hover:shadow-sm cursor-pointer active:scale-[0.99]"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="w-8 h-8 rounded-lg border bg-sky-500/12 text-sky-600 dark:text-sky-400 border-sky-500/25 flex items-center justify-center shrink-0">
-                    <RotateCcw className="w-4 h-4" />
-                  </div>
-                  <div className="flex items-center gap-1 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
-                    <span>1-Click Restore</span>
-                    <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-                  </div>
-                </div>
-                <div className="mt-2.5 flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">Removed System Apps</span>
-                  <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 shrink-0">{removedSystemApps.length}</span>
-                </div>
-                <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">Uninstalled for user 0 — restore instantly without root</p>
-              </button>
-            )}
           </div>
+
+          {hasSecondaryCards && (
+            <div className="pt-1 space-y-2">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  System &amp; Advanced
+                </span>
+                <span className="text-[10px] text-zinc-400">Separated from normal apps</span>
+              </div>
+              <div className="grid grid-cols-1 @[420px]/dock:grid-cols-2 gap-2.5">
+                {internalModulesBucket.apps.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => openBucket(internalModulesBucket)}
+                    className="group text-left rounded-xl p-3 bg-amber-500/[0.04] dark:bg-amber-500/[0.06] border border-amber-500/25 hover:border-amber-500/50 transition-all hover:shadow-sm cursor-pointer active:scale-[0.99]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="w-8 h-8 rounded-lg border bg-amber-500/12 text-amber-600 dark:text-amber-400 border-amber-500/25 flex items-center justify-center shrink-0">
+                        <Cpu className="w-4 h-4" />
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
+                        <span>{formatBytes(internalModulesBucket.totalBytes)}</span>
+                        <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                      </div>
+                    </div>
+                    <div className="mt-2.5 flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {internalModulesBucket.title}
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                        {internalModulesBucket.apps.length}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">
+                      {internalModulesBucket.description}
+                    </p>
+                  </button>
+                )}
+
+                {removedSystemApps.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSheetMode("history")}
+                    className="group text-left rounded-xl p-3 bg-sky-500/[0.04] dark:bg-sky-500/[0.06] border border-sky-500/25 hover:border-sky-500/50 transition-all hover:shadow-sm cursor-pointer active:scale-[0.99]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="w-8 h-8 rounded-lg border bg-sky-500/12 text-sky-600 dark:text-sky-400 border-sky-500/25 flex items-center justify-center shrink-0">
+                        <RotateCcw className="w-4 h-4" />
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                        <span>1-Click Restore</span>
+                        <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                      </div>
+                    </div>
+                    <div className="mt-2.5 flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">Removed System Apps</span>
+                      <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 shrink-0">{removedSystemApps.length}</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">Uninstalled for user 0 — restore instantly without root</p>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -960,6 +1386,15 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
             </div>
           </div>
 
+          {activeBucketId === "internal_modules" && (
+            <div className="shrink-0 px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/25 flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>
+                <strong>Caution:</strong> These are non-launchable language packs, voice/keyboard plugins, or internal OEM modules. Keep unless you know you don&apos;t need them.
+              </span>
+            </div>
+          )}
+
           <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col justify-center">
             {deckComplete ? (
               <div className="w-full max-w-lg mx-auto rounded-2xl bg-white dark:bg-[#141419] border border-zinc-200/90 dark:border-zinc-800/90 p-6 text-center shadow-sm animate-fade-in space-y-4">
@@ -994,71 +1429,88 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
                 </div>
               </div>
             ) : currentCard ? (
-              <div className="w-full max-w-lg mx-auto space-y-3">
-                <div className="relative pb-2.5">
-                  {nextCard && (
-                    <div
-                      aria-hidden="true"
-                      className="absolute inset-x-3 bottom-0 h-8 rounded-b-2xl bg-white/70 dark:bg-[#141419]/65 border border-zinc-200/70 dark:border-zinc-800/70 flex items-end justify-between px-4 pb-1.5 pointer-events-none select-none"
+              <div className="grid grid-cols-1 @[660px]/dock:grid-cols-[minmax(0,1fr)_240px] gap-3.5 items-stretch max-w-3xl mx-auto w-full">
+                <div className="min-w-0 flex flex-col justify-between space-y-3">
+                  <div className="relative pb-2.5">
+                    {nextCard && (
+                      <div
+                        aria-hidden="true"
+                        className="absolute inset-x-3 bottom-0 h-8 rounded-b-2xl bg-white/70 dark:bg-[#141419]/65 border border-zinc-200/70 dark:border-zinc-800/70 flex items-end justify-between px-4 pb-1.5 pointer-events-none select-none"
+                      >
+                        <span className="text-[10px] text-zinc-400 truncate max-w-[65%]">
+                          Next: {getAppName(nextCard)}
+                        </span>
+                        <span className="text-[10px] font-mono tabular-nums text-zinc-400">
+                          {formatBytes(nextCard.totalBytes)}
+                        </span>
+                      </div>
+                    )}
+                    <FocusAppCard
+                      key={currentCard.packageName}
+                      app={currentCard}
+                      preview={currentPreview}
+                      queuedItem={queueByPkg.get(currentCard.packageName)}
+                      launching={launchingPkg === currentCard.packageName}
+                      copied={copiedPkg === currentCard.packageName}
+                      onCopyPackage={() => void handleCopyPackage(currentCard.packageName)}
+                      onLaunch={() => void handleLaunchApp(currentCard)}
+                      onBrowseData={() =>
+                        navigateToSearchHit(
+                          serial,
+                          serialUseRoot ? `/data/data/${currentCard.packageName}` : `/sdcard/Android/data/${currentCard.packageName}`,
+                          true
+                        )
+                      }
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDecision("keep")}
+                      className="h-11 px-2 rounded-xl bg-white dark:bg-[#141419] hover:bg-emerald-500/10 border border-zinc-200 dark:border-zinc-800 hover:border-emerald-500/40 text-zinc-800 dark:text-zinc-100 hover:text-emerald-600 dark:hover:text-emerald-400 transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
                     >
-                      <span className="text-[10px] text-zinc-400 truncate max-w-[65%]">Next: {nextCard.displayName}</span>
-                      <span className="text-[10px] font-mono tabular-nums text-zinc-400">{formatBytes(nextCard.totalBytes)}</span>
-                    </div>
-                  )}
-                  <FocusAppCard
-                    key={currentCard.packageName}
-                    app={currentCard}
-                    queuedItem={queueByPkg.get(currentCard.packageName)}
-                    launching={launchingPkg === currentCard.packageName}
-                    copied={copiedPkg === currentCard.packageName}
-                    onCopyPackage={() => void handleCopyPackage(currentCard.packageName)}
-                    onLaunch={() => void handleLaunchApp(currentCard)}
-                    onBrowseData={() =>
-                      navigateToSearchHit(
-                        serial,
-                        serialUseRoot ? `/data/data/${currentCard.packageName}` : `/sdcard/Android/data/${currentCard.packageName}`,
-                        true
-                      )
-                    }
-                  />
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold"><ArrowLeft className="w-3.5 h-3.5" /><span>Keep</span></span>
+                      <kbd className="text-[9px] font-mono text-zinc-400">←</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDecision("skip")}
+                      className="h-11 px-2 rounded-xl bg-white dark:bg-[#141419] hover:bg-zinc-100 dark:hover:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
+                    >
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold"><ArrowDown className="w-3.5 h-3.5" /><span>Skip</span></span>
+                      <kbd className="text-[9px] font-mono text-zinc-400">↓</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={currentCard.safetyTier === "protected" || currentCard.isDisabled}
+                      onClick={() => handleDecision("disable")}
+                      className="h-11 px-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/18 border border-amber-500/30 text-amber-700 dark:text-amber-300 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
+                    >
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold"><Ban className="w-3.5 h-3.5" /><span>Freeze</span></span>
+                      <kbd className="text-[9px] font-mono opacity-75">F</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={currentCard.safetyTier === "protected"}
+                      onClick={() => handleDecision("uninstall")}
+                      className="h-11 px-2 rounded-xl bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/35 text-rose-600 dark:text-rose-400 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
+                    >
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold"><span>Uninstall</span><ArrowRight className="w-3.5 h-3.5" /></span>
+                      <kbd className="text-[9px] font-mono opacity-75">→</kbd>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-4 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleDecision("keep")}
-                    className="h-11 px-2 rounded-xl bg-white dark:bg-[#141419] hover:bg-emerald-500/10 border border-zinc-200 dark:border-zinc-800 hover:border-emerald-500/40 text-zinc-800 dark:text-zinc-100 hover:text-emerald-600 dark:hover:text-emerald-400 transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
-                  >
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold"><ArrowLeft className="w-3.5 h-3.5" /><span>Keep</span></span>
-                    <kbd className="text-[9px] font-mono text-zinc-400">←</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDecision("skip")}
-                    className="h-11 px-2 rounded-xl bg-white dark:bg-[#141419] hover:bg-zinc-100 dark:hover:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
-                  >
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold"><ArrowDown className="w-3.5 h-3.5" /><span>Skip</span></span>
-                    <kbd className="text-[9px] font-mono text-zinc-400">↓</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={currentCard.safetyTier === "protected" || currentCard.isDisabled}
-                    onClick={() => handleDecision("disable")}
-                    className="h-11 px-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/18 border border-amber-500/30 text-amber-700 dark:text-amber-300 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
-                  >
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold"><Ban className="w-3.5 h-3.5" /><span>Freeze</span></span>
-                    <kbd className="text-[9px] font-mono opacity-75">F</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={currentCard.safetyTier === "protected"}
-                    onClick={() => handleDecision("uninstall")}
-                    className="h-11 px-2 rounded-xl bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/35 text-rose-600 dark:text-rose-400 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 active:scale-[0.98]"
-                  >
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold"><span>Uninstall</span><ArrowRight className="w-3.5 h-3.5" /></span>
-                    <kbd className="text-[9px] font-mono opacity-75">→</kbd>
-                  </button>
-                </div>
+                <AppPreviewPhonePanel
+                  app={currentCard}
+                  preview={currentPreview}
+                  peekDataUrl={currentPeekUrl}
+                  peeking={peekingPkg === currentCard.packageName}
+                  launching={launchingPkg === currentCard.packageName}
+                  onPeek={() => void handlePeekScreen(currentCard)}
+                  onLaunch={() => void handleLaunchApp(currentCard)}
+                />
               </div>
             ) : null}
           </div>
@@ -1079,7 +1531,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => setSheetMode((m) => (m === "history" ? "none" : "history"))} 
+              onClick={() => setSheetMode((m) => (m === "history" ? "none" : "history"))}
               className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer inline-flex items-center gap-1 tabular-nums ${
                 sheetMode === "history" ? "bg-sky-500/15 border-sky-500/35 text-sky-600 dark:text-sky-300" : "bg-zinc-100 dark:bg-[#1c1c22] border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100"
               }`}
@@ -1133,15 +1585,20 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
               ) : (
                 queue.map((item) => {
                   const res = batchResults[item.app.packageName];
+                  const prevInfo = getPreview(item.app.packageName);
+                  const resolvedName = prevInfo?.appName || item.app.displayName;
                   return (
                     <div key={item.app.packageName} className="px-4 py-2.5 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className={`w-7 h-7 rounded-lg border text-[10px] font-bold flex items-center justify-center shrink-0 ${getAvatarClass(item.app.packageName)}`}>
-                          {getMonogram(item.app.displayName, item.app.packageName)}
-                        </div>
+                        <AppIconBadge
+                          packageName={item.app.packageName}
+                          displayName={resolvedName}
+                          iconDataUrl={prevInfo?.iconDataUrl}
+                          size="sm"
+                        />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{item.app.displayName}</span>
+                            <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{resolvedName}</span>
                             <span className={`px-1.5 py-0.2 rounded text-[9px] font-semibold uppercase tracking-wide shrink-0 ${item.action === "uninstall" ? "bg-rose-500/15 text-rose-600 dark:text-rose-400" : "bg-amber-500/15 text-amber-600 dark:text-amber-400"}`}>
                               {item.action === "uninstall" ? "Uninstall" : "Freeze"}
                             </span>
@@ -1191,7 +1648,8 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
                   onClick={() => void handleExecuteCleanup()}
                   className="h-8 px-4 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white shadow-xs disabled:opacity-40 transition-colors cursor-pointer inline-flex items-center gap-1.5"
                 >
-                  {executing ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /><span>Executing Cleanup…</span></> : <><Trash2 className="w-3.5 h-3.5" /><span>Execute Cleanup ({queue.length})</span></>}
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Execute Cleanup ({queue.length})</span>
                 </button>
               </div>
             </div>
@@ -1267,13 +1725,13 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
                       return (
                         <div key={app.packageName} className="px-3 py-2 flex items-center justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{app.displayName}</div>
+                            <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{getAppName(app)}</div>
                             <div className="text-[10px] font-mono text-zinc-400 truncate">{app.packageName}</div>
                           </div>
                           <button
                             type="button"
                             disabled={Boolean(restoringPkg)}
-                            onClick={() => void handleRestorePackage(app.packageName, app.displayName, app.isSystem, app.isUninstalledForUser)}
+                            onClick={() => void handleRestorePackage(app.packageName, getAppName(app), app.isSystem, app.isUninstalledForUser)}
                             className="h-6 px-2.5 rounded-md text-[11px] font-medium bg-sky-500/12 hover:bg-sky-500/20 text-sky-600 dark:text-sky-300 border border-sky-500/25 disabled:opacity-40 transition-colors cursor-pointer inline-flex items-center gap-1 shrink-0"
                           >
                             {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
@@ -1289,12 +1747,24 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
           </div>
         </div>
       )}
+
+      {overlayState &&
+        createPortal(
+          <CleanupProgressOverlay
+            state={overlayState}
+            executing={executing}
+            getPreview={getPreview}
+            onDismiss={() => setOverlayState(null)}
+          />,
+          document.body
+        )}
     </div>
   );
 };
 
 interface FocusAppCardProps {
   app: AppCleanerEntry;
+  preview?: AppPreviewInfo;
   queuedItem?: QueuedCleanerItem;
   launching: boolean;
   copied: boolean;
@@ -1305,6 +1775,7 @@ interface FocusAppCardProps {
 
 const FocusAppCard: React.FC<FocusAppCardProps> = ({
   app,
+  preview,
   queuedItem,
   launching,
   copied,
@@ -1312,6 +1783,7 @@ const FocusAppCard: React.FC<FocusAppCardProps> = ({
   onLaunch,
   onBrowseData,
 }) => {
+  const resolvedName = preview?.appName || app.displayName;
   const safety = formatSafetyTier(app.safetyTier);
   const SafetyIcon = safety.icon;
   const source = formatInstallSource(app.installSource);
@@ -1330,12 +1802,15 @@ const FocusAppCard: React.FC<FocusAppCardProps> = ({
         </div>
       )}
       <div className="flex items-start gap-3">
-        <div className={`w-11 h-11 rounded-xl border text-sm font-bold flex items-center justify-center shrink-0 select-none ${getAvatarClass(app.packageName)}`}>
-          {getMonogram(app.displayName, app.packageName)}
-        </div>
+        <AppIconBadge
+          packageName={app.packageName}
+          displayName={resolvedName}
+          iconDataUrl={preview?.iconDataUrl}
+          size="md"
+        />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
-            <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-50 truncate">{app.displayName}</h3>
+            <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-50 truncate">{resolvedName}</h3>
             {app.isDisabled && <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase bg-zinc-200 dark:bg-zinc-800 text-zinc-500 shrink-0">Disabled</span>}
           </div>
           <button type="button" onClick={onCopyPackage} title="Click to copy package name" className="mt-0.5 max-w-full inline-flex items-center gap-1 text-[11px] font-mono text-zinc-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer">
@@ -1379,7 +1854,7 @@ const FocusAppCard: React.FC<FocusAppCardProps> = ({
           {usage.fgLabel && <span className="text-[10px] font-mono tabular-nums text-zinc-400">{usage.fgLabel}</span>}
         </div>
         <div className="flex items-center gap-1.5">
-          <button type="button" disabled={launching || app.isDisabled} onClick={onLaunch} title="Launch this app on your phone to visually verify it" className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-500/12 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 disabled:opacity-40 transition-colors cursor-pointer inline-flex items-center gap-1">
+          <button type="button" disabled={launching || app.isDisabled || !app.hasLauncher} onClick={onLaunch} title="Launch this app on your phone to visually verify it" className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-500/12 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 disabled:opacity-40 transition-colors cursor-pointer inline-flex items-center gap-1">
             {launching ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
             <span>Launch on Phone</span>
           </button>
@@ -1388,6 +1863,339 @@ const FocusAppCard: React.FC<FocusAppCardProps> = ({
             <span>Browse Data</span>
           </button>
         </div>
+      </div>
+    </div>
+  );
+};
+
+interface AppPreviewPhonePanelProps {
+  app: AppCleanerEntry;
+  preview?: AppPreviewInfo;
+  peekDataUrl?: string;
+  peeking: boolean;
+  launching: boolean;
+  onPeek: () => void;
+  onLaunch: () => void;
+}
+
+const AppPreviewPhonePanel: React.FC<AppPreviewPhonePanelProps> = ({
+  app,
+  preview,
+  peekDataUrl,
+  peeking,
+  launching,
+  onPeek,
+  onLaunch,
+}) => {
+  const resolvedName = preview?.appName || app.displayName;
+  const versionBadge = formatVersionBadge(preview?.versionName);
+  const installedDate = formatDumpsysDate(preview?.firstInstallTime);
+  const updatedDate = formatDumpsysDate(preview?.lastUpdateTime);
+  const canLaunch = !app.isDisabled && app.hasLauncher;
+
+  return (
+    <div className="rounded-2xl bg-white dark:bg-[#141419] border border-zinc-200/90 dark:border-zinc-800/90 shadow-md flex flex-col overflow-hidden min-h-[260px]">
+      {/* Mini status-bar / bezel header */}
+      <div className="px-3 py-2 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-[#101015] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Smartphone className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 truncate">
+            App Preview
+          </span>
+          {versionBadge && (
+            <span className="px-1.5 py-0.2 rounded bg-zinc-200/80 dark:bg-zinc-800 text-[9px] font-mono text-zinc-600 dark:text-zinc-300 truncate max-w-[78px]">
+              {versionBadge}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          disabled={peeking || !canLaunch}
+          onClick={onPeek}
+          title={canLaunch ? "Capture live app home screen from device" : "App is disabled or non-launchable"}
+          className="p-1 rounded-md text-zinc-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+        >
+          <RefreshCw className={`w-3 h-3 ${peeking ? "animate-spin text-indigo-500" : ""}`} />
+        </button>
+      </div>
+
+      {/* Main phone preview stage */}
+      <div className="relative flex-1 min-h-[220px] flex flex-col bg-zinc-50/60 dark:bg-[#0c0c10]">
+        {peeking ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-4 text-center gap-3 relative overflow-hidden">
+            <div className="absolute inset-0 bg-gradient-to-b from-indigo-500/5 via-violet-500/10 to-transparent animate-pulse" />
+            <div className="relative w-11 h-11 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-500">
+              <Loader2 className="w-5 h-5 animate-spin" />
+            </div>
+            <div className="relative space-y-0.5">
+              <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">Peeking Screen…</div>
+              <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                Launching &amp; capturing first frame
+              </div>
+            </div>
+          </div>
+        ) : peekDataUrl ? (
+          <div className="relative flex-1 min-h-[220px] overflow-hidden group">
+            <img
+              src={peekDataUrl}
+              alt={`${resolvedName} screen preview`}
+              className="w-full h-full object-cover object-top"
+            />
+            <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/85 via-black/55 to-transparent flex items-center justify-center gap-1.5">
+              <button
+                type="button"
+                disabled={peeking || !canLaunch}
+                onClick={onPeek}
+                className="h-6 px-2 rounded-md text-[10px] font-medium bg-white/15 hover:bg-white/25 text-white backdrop-blur-xs border border-white/20 transition-colors cursor-pointer inline-flex items-center gap-1"
+              >
+                <RefreshCw className="w-2.5 h-2.5" />
+                <span>Re-capture</span>
+              </button>
+              <button
+                type="button"
+                disabled={launching || !canLaunch}
+                onClick={onLaunch}
+                className="h-6 px-2 rounded-md text-[10px] font-medium bg-indigo-500/85 hover:bg-indigo-500 text-white backdrop-blur-xs border border-indigo-400/40 transition-colors cursor-pointer inline-flex items-center gap-1"
+              >
+                {launching ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Play className="w-2.5 h-2.5" />}
+                <span>Launch</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-between p-4 text-center">
+            <div className="flex-1 flex flex-col items-center justify-center gap-2.5">
+              <div className="relative">
+                <div className="absolute -inset-2.5 rounded-3xl bg-indigo-500/12 dark:bg-indigo-500/18 blur-xl pointer-events-none" />
+                <div className="relative">
+                  <AppIconBadge
+                    packageName={app.packageName}
+                    displayName={resolvedName}
+                    iconDataUrl={preview?.iconDataUrl}
+                    size="lg"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1 max-w-full px-1">
+                <div className="text-xs font-bold text-zinc-900 dark:text-zinc-50 line-clamp-2 leading-snug">
+                  {resolvedName}
+                </div>
+                {(installedDate || updatedDate) && (
+                  <div className="space-y-0.5 text-[10px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                    {installedDate && <div>Installed {installedDate}</div>}
+                    {updatedDate && updatedDate !== installedDate && <div>Updated {updatedDate}</div>}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="w-full pt-3">
+              {canLaunch ? (
+                <button
+                  type="button"
+                  onClick={onPeek}
+                  className="w-full h-8 px-3 rounded-xl text-[11px] font-semibold bg-indigo-600/10 hover:bg-indigo-600/18 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Peek Home Screen</span>
+                </button>
+              ) : (
+                <div className="text-[10px] text-zinc-400 px-2 py-1.5 rounded-lg bg-zinc-100/80 dark:bg-zinc-900/70 border border-zinc-200/70 dark:border-zinc-800/70">
+                  {app.isDisabled ? "App is disabled" : "Background / non-launchable module"}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface CleanupProgressOverlayProps {
+  state: CleanupOverlayState;
+  executing: boolean;
+  getPreview: (pkg: string) => AppPreviewInfo | undefined;
+  onDismiss: () => void;
+}
+
+const CleanupProgressOverlay: React.FC<CleanupProgressOverlayProps> = ({
+  state,
+  executing,
+  getPreview,
+  onDismiss,
+}) => {
+  const pct = state.total > 0 ? Math.min(100, Math.round((state.completed / state.total) * 100)) : 0;
+  const elapsedSec = (state.elapsedMs / 1000).toFixed(1);
+  const currentItem = state.currentPkg
+    ? state.items.find((it) => it.app.packageName === state.currentPkg)
+    : undefined;
+  const currentPrev = currentItem ? getPreview(currentItem.app.packageName) : undefined;
+  const currentName = currentItem
+    ? currentPrev?.appName || currentItem.app.displayName
+    : null;
+
+  const allSuccess = state.finished && state.failCount === 0;
+
+  return (
+    <div className="fixed inset-0 z-[100] bg-black/55 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in">
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#141419] border border-zinc-200/90 dark:border-zinc-800/90 shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-zinc-200/80 dark:border-zinc-800/80 space-y-3 shrink-0">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                  allSuccess
+                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-500"
+                    : state.finished
+                    ? "bg-amber-500/15 border-amber-500/30 text-amber-500"
+                    : "bg-indigo-500/15 border-indigo-500/30 text-indigo-500"
+                }`}
+              >
+                {allSuccess ? (
+                  <CheckCircle2 className="w-5 h-5" />
+                ) : state.finished ? (
+                  <AlertTriangle className="w-5 h-5" />
+                ) : (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-50 truncate">
+                  {allSuccess
+                    ? `Cleaned ${state.okCount} app${state.okCount === 1 ? "" : "s"}!`
+                    : state.finished
+                    ? `Cleanup Finished (${state.okCount} ok, ${state.failCount} failed)`
+                    : "Cleaning Device…"}
+                </h3>
+                <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                  <span>
+                    {state.completed} / {state.total} processed
+                  </span>
+                  <span>·</span>
+                  <span className="font-mono">{elapsedSec}s</span>
+                </div>
+              </div>
+            </div>
+            <span className="text-sm font-bold font-mono tabular-nums text-indigo-600 dark:text-indigo-400 shrink-0">
+              {pct}%
+            </span>
+          </div>
+
+          {/* Gradient progress bar */}
+          <div className="h-2 w-full rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden">
+            <div
+              style={{ width: `${pct}%` }}
+              className={`h-full transition-all duration-200 ${
+                allSuccess
+                  ? "bg-gradient-to-r from-emerald-500 to-teal-400"
+                  : "bg-gradient-to-r from-indigo-500 to-violet-500"
+              }`}
+            />
+          </div>
+
+          {/* Currently processing app highlight */}
+          {!state.finished && currentItem && currentName && (
+            <div className="rounded-xl bg-zinc-50 dark:bg-[#101014] border border-zinc-200/80 dark:border-zinc-800/80 px-3 py-2 flex items-center gap-2.5">
+              <AppIconBadge
+                packageName={currentItem.app.packageName}
+                displayName={currentName}
+                iconDataUrl={currentPrev?.iconDataUrl}
+                size="sm"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                  {currentName}
+                </div>
+                <div className="text-[10px] font-mono text-zinc-400 truncate">
+                  {currentItem.app.packageName}
+                </div>
+              </div>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide shrink-0 ${
+                  currentItem.action === "uninstall"
+                    ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                    : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                }`}
+              >
+                {currentItem.action === "uninstall" ? "Uninstalling" : "Freezing"}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Compact scrollable live checklist */}
+        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-zinc-200/60 dark:divide-zinc-800/60 max-h-64">
+          {state.items.map((item) => {
+            const st = state.itemStatus[item.app.packageName] ?? { status: "pending" };
+            const prevInfo = getPreview(item.app.packageName);
+            const name = prevInfo?.appName || item.app.displayName;
+            return (
+              <div key={item.app.packageName} className="px-5 py-2 flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-4 h-4 flex items-center justify-center shrink-0">
+                    {st.status === "running" ? (
+                      <Loader2 className="w-3.5 h-3.5 text-indigo-500 animate-spin" />
+                    ) : st.status === "ok" ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                    ) : st.status === "error" ? (
+                      <XCircle className="w-3.5 h-3.5 text-rose-500" />
+                    ) : (
+                      <span className="w-1.5 h-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600" />
+                    )}
+                  </div>
+                  <AppIconBadge
+                    packageName={item.app.packageName}
+                    displayName={name}
+                    iconDataUrl={prevInfo?.iconDataUrl}
+                    size="sm"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{name}</div>
+                    {st.status === "error" && st.message ? (
+                      <div className="text-[10px] text-rose-500 truncate">{st.message}</div>
+                    ) : (
+                      <div className="text-[10px] font-mono text-zinc-400 truncate">{item.app.packageName}</div>
+                    )}
+                  </div>
+                </div>
+                <span
+                  className={`text-[10px] font-medium shrink-0 ${
+                    st.status === "ok"
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : st.status === "error"
+                      ? "text-rose-500"
+                      : st.status === "running"
+                      ? "text-indigo-500"
+                      : "text-zinc-400"
+                  }`}
+                >
+                  {st.status === "ok"
+                    ? "Done"
+                    : st.status === "error"
+                    ? "Failed"
+                    : st.status === "running"
+                    ? "Working…"
+                    : "Pending"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Footer: ONLY shown after execution finishes with failures (no Close button while executing!) */}
+        {!executing && state.finished && state.failCount > 0 && (
+          <div className="px-5 py-3 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/80 dark:bg-[#111115] flex justify-end shrink-0">
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="h-8 px-4 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs transition-colors cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

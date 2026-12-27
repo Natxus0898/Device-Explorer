@@ -622,6 +622,8 @@ pub struct AppCleanerEntry {
     pub is_system: bool,
     pub is_disabled: bool,
     pub is_uninstalled_for_user: bool,
+    pub has_launcher: bool,
+    pub is_internal_module: bool,
     pub install_source: InstallSource,
     pub installer_package: String,
     pub apk_bytes: u64,
@@ -673,4 +675,28 @@ pub struct CleanerActionItemResult {
     pub ok: bool,
     pub message: String,
     pub backup_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanerBatchProgressEvent {
+    pub serial: String,
+    pub completed: usize,
+    pub total: usize,
+    pub package_name: String,
+    pub action: CleanerAction,
+    pub ok: bool,
+    pub message: String,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreviewInfo {
+    pub package_name: String,
+    pub app_name: Option<String>,
+    pub icon_data_url: Option<String>,
+    pub version_name: Option<String>,
+    pub first_install_time: Option<String>,
+    pub last_update_time: Option<String>,
 }

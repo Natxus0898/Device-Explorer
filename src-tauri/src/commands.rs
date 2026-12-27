@@ -9,13 +9,14 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::adb::{
-    apk, capture, cleaner, ddms, devices, devtools, layout, mirror, profiler, shell, snapshot,
-    sync, tunnels,
+    apk, app_meta, capture, cleaner, ddms, devices, devtools, layout, mirror, profiler, shell,
+    snapshot, sync, tunnels,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ActiveAppWindow, AppCleanerScanResponse, AppSettings, BookmarkData, CleanerAction,
-    CleanerActionItemResult, CleanerBatchItem, ConflictAction, ConflictItem, DashboardInfo,
+    ActiveAppWindow, AppCleanerScanResponse, AppPreviewInfo, AppSettings, BookmarkData,
+    CleanerAction, CleanerActionItemResult, CleanerBatchItem, ConflictAction, ConflictItem,
+    DashboardInfo,
     DdmsProcessInfo, DeviceCapabilities, DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind,
     FilePreviewResponse, GfxInfoSummary, IntentRequest, LayoutCaptureResponse, LayoutNode, LintHit,
     ListDirResponse, MdnsServiceInfo, MemInfoSummary, PackageDetails, PackageInfo,
@@ -1735,6 +1736,7 @@ pub async fn cleaner_execute_action(
 
 #[tauri::command]
 pub async fn cleaner_execute_batch(
+    app: AppHandle,
     serial: String,
     items: Vec<CleanerBatchItem>,
     backup_dir: Option<String>,
@@ -1745,7 +1747,7 @@ pub async fn cleaner_execute_batch(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let cancel_token = CancellationToken::new();
-    cleaner::execute_cleaner_batch(&serial, items, backup_path.as_deref(), &cancel_token)
+    cleaner::execute_cleaner_batch(&app, &serial, items, backup_path.as_deref(), &cancel_token)
         .await
         .map_err(Into::into)
 }
@@ -1753,4 +1755,25 @@ pub async fn cleaner_execute_batch(
 #[tauri::command]
 pub async fn cleaner_trim_caches(serial: String) -> Result<String, String> {
     cleaner::trim_all_caches(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn cleaner_get_app_preview(
+    serial: String,
+    package_name: String,
+    apk_path: String,
+) -> Result<AppPreviewInfo, String> {
+    app_meta::get_app_preview(&serial, &package_name, &apk_path)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn cleaner_peek_app_screen(
+    serial: String,
+    package_name: String,
+) -> Result<String, String> {
+    app_meta::peek_app_screen(&serial, &package_name)
+        .await
+        .map_err(Into::into)
 }

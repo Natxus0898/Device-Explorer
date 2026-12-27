@@ -3,11 +3,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveAppWindow,
   AppCleanerScanResponse,
+  AppPreviewInfo,
   AppSettings,
   BookmarkData,
   CleanerAction,
   CleanerActionItemResult,
   CleanerBatchItem,
+  CleanerBatchProgressEvent,
   ConflictItem,
   DashboardInfo,
   DeviceInfo,
@@ -626,4 +628,21 @@ export const api = {
 
   onMirrorFrame: (cb: (ev: MirrorFrameEvent) => void): Promise<UnlistenFn> =>
     listen<MirrorFrameEvent>("mirror-frame", (e) => cb(e.payload)),
+
+  cleanerGetAppPreview: (serial: string, packageName: string, apkPath: string) =>
+    invoke<AppPreviewInfo>("cleaner_get_app_preview", {
+      serial,
+      packageName,
+      apkPath,
+    }),
+
+  cleanerPeekAppScreen: (serial: string, packageName: string) =>
+    invoke<string>("cleaner_peek_app_screen", { serial, packageName }),
+
+  onCleanerBatchProgress: (
+    cb: (ev: CleanerBatchProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<CleanerBatchProgressEvent>("cleaner-batch-progress", (e) =>
+      cb(e.payload)
+    ),
 };

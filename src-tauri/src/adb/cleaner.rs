@@ -1,19 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{Datelike, NaiveDateTime, TimeZone, Utc};
+use tauri::Emitter;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::adb::protocol::run_exec_bytes;
 use crate::adb::shell::{run_shell, shell_escape};
 use crate::adb::sync;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AppCleanerEntry, AppCleanerScanResponse, CleanerAction, CleanerActionItemResult,
-    CleanerBatchItem, InstallSource, SafetyTier,
+    CleanerBatchItem, CleanerBatchProgressEvent, InstallSource, SafetyTier,
 };
 
-const STREAM_A_CMD: &str = "echo __DE_ALL__; cmd package list packages -f -i 2>/dev/null || pm list packages -f -i 2>/dev/null; echo __DE_SYS__; cmd package list packages -s 2>/dev/null || pm list packages -s 2>/dev/null; echo __DE_DIS__; cmd package list packages -d 2>/dev/null || pm list packages -d 2>/dev/null; echo __DE_UNINST_SYS__; cmd package list packages -u -s 2>/dev/null || pm list packages -u -s 2>/dev/null; echo __DE_DISK__; dumpsys diskstats 2>/dev/null";
+const STREAM_A_CMD: &str = "echo __DE_ALL__; cmd package list packages -f -i 2>/dev/null || pm list packages -f -i 2>/dev/null; echo __DE_SYS__; cmd package list packages -s 2>/dev/null || pm list packages -s 2>/dev/null; echo __DE_DIS__; cmd package list packages -d 2>/dev/null || pm list packages -d 2>/dev/null; echo __DE_UNINST_SYS__; cmd package list packages -u -s 2>/dev/null || pm list packages -u -s 2>/dev/null; echo __DE_LAUNCHER__; cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null; echo __DE_DISK__; dumpsys diskstats 2>/dev/null";
 
 const STREAM_B_CMD: &str = "dumpsys usagestats 2>/dev/null | grep -E 'In-memory (daily|weekly|monthly|yearly) stats|package=.*(lastTimeUsed=|lastTime=)'";
 
@@ -29,6 +34,7 @@ pub(crate) struct ParsedStreamA {
     pub system_pkgs: HashSet<String>,
     pub disabled_pkgs: HashSet<String>,
     pub uninstalled_system_pkgs: HashSet<String>,
+    pub launcher_pkgs: HashSet<String>,
     pub diskstats: HashMap<String, (u64, u64, u64)>,
 }
 
@@ -44,10 +50,12 @@ pub(crate) struct UsageStatsEntry {
 pub async fn scan_apps(serial: &str) -> AppResult<AppCleanerScanResponse> {
     let started = Instant::now();
 
-    let (stream_a_out, stream_b_out) = tokio::try_join!(
-        run_shell(serial, STREAM_A_CMD, false),
-        run_shell(serial, STREAM_B_CMD, false),
+    let (stream_a_bytes, stream_b_bytes) = tokio::try_join!(
+        run_exec_bytes(serial, STREAM_A_CMD),
+        run_exec_bytes(serial, STREAM_B_CMD),
     )?;
+    let stream_a_out = String::from_utf8_lossy(&stream_a_bytes).into_owned();
+    let stream_b_out = String::from_utf8_lossy(&stream_b_bytes).into_owned();
 
     let parsed_a = parse_stream_a(&stream_a_out);
     let usage_map = parse_usagestats(&stream_b_out);
@@ -60,6 +68,8 @@ pub async fn scan_apps(serial: &str) -> AppResult<AppCleanerScanResponse> {
     for (pkg, row) in &parsed_a.installed {
         let is_system = parsed_a.system_pkgs.contains(pkg);
         let is_disabled = parsed_a.disabled_pkgs.contains(pkg);
+        let has_launcher = parsed_a.launcher_pkgs.contains(pkg);
+        let is_internal_module = is_internal_module_package(pkg, &row.apk_path, has_launcher);
         let (safety_tier, bloat_reason) = classify_package(pkg, &row.apk_path, is_system);
         let install_source = classify_install_source(&row.installer, is_system);
         let (apk_bytes, data_bytes, cache_bytes) =
@@ -76,6 +86,8 @@ pub async fn scan_apps(serial: &str) -> AppResult<AppCleanerScanResponse> {
             is_system,
             is_disabled,
             is_uninstalled_for_user: false,
+            has_launcher,
+            is_internal_module,
             install_source,
             installer_package: row.installer.clone(),
             apk_bytes,
@@ -106,6 +118,8 @@ pub async fn scan_apps(serial: &str) -> AppResult<AppCleanerScanResponse> {
             is_system: true,
             is_disabled,
             is_uninstalled_for_user: true,
+            has_launcher: false,
+            is_internal_module: is_internal_module_package(pkg, "", false),
             install_source: InstallSource::Preinstalled,
             installer_package: String::new(),
             apk_bytes: 0,
@@ -142,7 +156,8 @@ pub async fn scan_apps(serial: &str) -> AppResult<AppCleanerScanResponse> {
             cmd_parts.push(format!("stat -c '%s %n' {} 2>/dev/null", escaped.join(" ")));
         }
         let batched_cmd = cmd_parts.join("; ");
-        if let Ok(stat_out) = run_shell(serial, &batched_cmd, false).await {
+        if let Ok(stat_bytes) = run_exec_bytes(serial, &batched_cmd).await {
+            let stat_out = String::from_utf8_lossy(&stat_bytes);
             let mut size_by_path: HashMap<String, u64> = HashMap::new();
             for line in stat_out.lines() {
                 let clean = line.trim_end_matches('\r').trim();
@@ -214,6 +229,7 @@ pub(crate) fn parse_stream_a(output: &str) -> ParsedStreamA {
         Sys,
         Dis,
         UninstSys,
+        Launcher,
         Disk,
     }
 
@@ -239,6 +255,10 @@ pub(crate) fn parse_stream_a(output: &str) -> ParsedStreamA {
             }
             "__DE_UNINST_SYS__" => {
                 section = Section::UninstSys;
+                continue;
+            }
+            "__DE_LAUNCHER__" => {
+                section = Section::Launcher;
                 continue;
             }
             "__DE_DISK__" => {
@@ -310,6 +330,14 @@ pub(crate) fn parse_stream_a(output: &str) -> ParsedStreamA {
                     let pkg = pkg.trim();
                     if !pkg.is_empty() {
                         result.uninstalled_system_pkgs.insert(pkg.to_string());
+                    }
+                }
+            }
+            Section::Launcher => {
+                if let Some((pkg, _activity)) = trimmed.split_once('/') {
+                    let pkg = pkg.trim();
+                    if !pkg.is_empty() && pkg.contains('.') && !pkg.contains(' ') {
+                        result.launcher_pkgs.insert(pkg.to_string());
                     }
                 }
             }
@@ -1132,62 +1160,61 @@ pub async fn execute_cleaner_action(
         return Err(AppError::Cancelled);
     }
 
+    let run_exec_str = |cmd: String| async move {
+        let bytes = run_exec_bytes(serial, &cmd).await?;
+        Ok::<String, AppError>(String::from_utf8_lossy(&bytes).into_owned())
+    };
+
     let raw_output = match action {
         CleanerAction::Uninstall => {
             let cmd = if is_system {
-                format!("pm uninstall --user 0 {} 2>&1", escaped_pkg)
+                format!("cmd package uninstall --user 0 {} 2>&1", escaped_pkg)
             } else {
-                format!("pm uninstall {} 2>&1", escaped_pkg)
+                format!("cmd package uninstall {} 2>&1", escaped_pkg)
             };
-            run_shell(serial, &cmd, false).await?
+            run_exec_str(cmd).await?
         }
         CleanerAction::UninstallKeepData => {
             let cmd = if is_system {
-                format!("pm uninstall -k --user 0 {} 2>&1", escaped_pkg)
+                format!("cmd package uninstall -k --user 0 {} 2>&1", escaped_pkg)
             } else {
-                format!("pm uninstall -k {} 2>&1", escaped_pkg)
+                format!("cmd package uninstall -k {} 2>&1", escaped_pkg)
             };
-            run_shell(serial, &cmd, false).await?
+            run_exec_str(cmd).await?
         }
         CleanerAction::Disable => {
-            let cmd = format!("pm disable-user --user 0 {} 2>&1", escaped_pkg);
-            run_shell(serial, &cmd, false).await?
+            let cmd = format!("cmd package disable-user --user 0 {} 2>&1", escaped_pkg);
+            run_exec_str(cmd).await?
         }
         CleanerAction::Restore => {
             if is_uninstalled_for_user {
-                let first = run_shell(
-                    serial,
-                    &format!("cmd package install-existing --user 0 {} 2>&1", escaped_pkg),
-                    false,
-                )
+                let first = run_exec_str(format!(
+                    "cmd package install-existing --user 0 {} 2>&1",
+                    escaped_pkg
+                ))
                 .await?;
                 if is_pm_output_success(&first) {
                     first
                 } else {
-                    run_shell(
-                        serial,
-                        &format!("cmd package install-existing {} 2>&1", escaped_pkg),
-                        false,
-                    )
-                    .await?
+                    run_exec_str(format!("cmd package install-existing {} 2>&1", escaped_pkg))
+                        .await?
                 }
             } else {
-                let first = run_shell(
-                    serial,
-                    &format!("pm enable --user 0 {} 2>&1", escaped_pkg),
-                    false,
-                )
+                let first = run_exec_str(format!(
+                    "cmd package enable --user 0 {} 2>&1",
+                    escaped_pkg
+                ))
                 .await?;
                 if is_pm_output_success(&first) {
                     first
                 } else {
-                    run_shell(serial, &format!("pm enable {} 2>&1", escaped_pkg), false).await?
+                    run_exec_str(format!("cmd package enable {} 2>&1", escaped_pkg)).await?
                 }
             }
         }
         CleanerAction::ClearData => {
-            let cmd = format!("pm clear --user 0 {} 2>&1", escaped_pkg);
-            run_shell(serial, &cmd, false).await?
+            let cmd = format!("cmd package clear --user 0 {} 2>&1", escaped_pkg);
+            run_exec_str(cmd).await?
         }
     };
 
@@ -1218,45 +1245,195 @@ fn is_pm_output_success(output: &str) -> bool {
         || output.contains("installed for user")
 }
 
-/// Execute a batch of cleaner actions sequentially, continuing on individual failures
-/// and returning per-item results.
+/// Classify whether a package is an internal OEM/stack module, language pack, overlay, or plugin
+/// that should not be mixed into normal user app triage buckets.
+pub fn is_internal_module_package(pkg: &str, apk_path: &str, has_launcher: bool) -> bool {
+    if !has_launcher {
+        return true;
+    }
+    let lower = pkg.to_ascii_lowercase();
+    let path_lower = apk_path.to_ascii_lowercase();
+
+    if path_lower.contains("/overlay/") || path_lower.contains("/apex/") {
+        return true;
+    }
+
+    // Language packs, TTS voices, on-device NMT/Bixby voice packs
+    if lower.contains(".lang_")
+        || lower.contains(".languagepack.")
+        || lower.contains(".ondevice.")
+        || lower.starts_with("com.samsung.smt.")
+        || lower.starts_with("com.samsung.android.ptts.")
+        || lower.starts_with("com.samsung.android.nmt.")
+        || lower.starts_with("com.samsung.android.bixby.ondevice.")
+        || lower.starts_with("com.google.android.tts.")
+    {
+        return true;
+    }
+
+    // RRO / Theme overlays
+    if lower.contains(".overlay")
+        || lower.contains(".rro")
+        || lower.contains("auto_generated_rro")
+    {
+        return true;
+    }
+
+    // OEM stack plugins, Good Lock modules, wearable plugins, Google safety modules
+    if lower.starts_with("com.samsung.accessory")
+        || lower.starts_with("com.samsung.wearable.")
+        || lower.starts_with("com.samsung.systemui.")
+        || lower.starts_with("com.google.android.trichromelibrary")
+        || matches!(
+            lower.as_str(),
+            "com.samsung.android.app.captureplugin"
+                | "com.samsung.android.app.clockface"
+                | "com.samsung.android.app.homestar"
+                | "com.samsung.android.multistar"
+                | "com.samsung.android.qstuner"
+                | "com.samsung.android.app.edgetouch"
+                | "com.samsung.android.sidegesturepad"
+                | "com.google.android.safetycore"
+                | "com.google.android.contactkeys"
+        )
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Execute a batch of cleaner actions with 4-way bounded concurrency when no APK backup
+/// is requested (or sequentially when backing up APKs), emitting real-time
+/// `cleaner-batch-progress` events after every completed package.
 pub async fn execute_cleaner_batch(
+    app: &tauri::AppHandle,
     serial: &str,
     items: Vec<CleanerBatchItem>,
     backup_dir: Option<&Path>,
     cancel_token: &CancellationToken,
 ) -> AppResult<Vec<CleanerActionItemResult>> {
-    let mut results = Vec::with_capacity(items.len());
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
 
-    for item in items {
-        if cancel_token.is_cancelled() {
-            return Err(AppError::Cancelled);
+    let mut ordered_results: Vec<Option<CleanerActionItemResult>> = vec![None; total];
+    let mut completed = 0usize;
+
+    if backup_dir.is_none() && total > 1 {
+        let sem = Arc::new(Semaphore::new(4));
+        let mut join_set: JoinSet<(usize, AppResult<CleanerActionItemResult>)> = JoinSet::new();
+
+        for (idx, item) in items.into_iter().enumerate() {
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::Other("Batch semaphore closed".into()))?;
+            let serial_owned = serial.to_string();
+            let token = cancel_token.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let res = execute_cleaner_action(
+                    &serial_owned,
+                    &item.package_name,
+                    item.action,
+                    item.is_system,
+                    item.is_uninstalled_for_user,
+                    None,
+                    &token,
+                )
+                .await;
+                let mapped = match res {
+                    Ok(r) => Ok(r),
+                    Err(AppError::Cancelled) => Err(AppError::Cancelled),
+                    Err(err) => Ok(CleanerActionItemResult {
+                        package_name: item.package_name,
+                        action: item.action,
+                        ok: false,
+                        message: err.to_string(),
+                        backup_paths: Vec::new(),
+                    }),
+                };
+                (idx, mapped)
+            });
         }
 
-        match execute_cleaner_action(
-            serial,
-            &item.package_name,
-            item.action,
-            item.is_system,
-            item.is_uninstalled_for_user,
-            backup_dir,
-            cancel_token,
-        )
-        .await
-        {
-            Ok(res) => results.push(res),
-            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
-            Err(err) => results.push(CleanerActionItemResult {
-                package_name: item.package_name,
-                action: item.action,
-                ok: false,
-                message: err.to_string(),
-                backup_paths: Vec::new(),
-            }),
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, res) = joined.map_err(|e| AppError::Other(e.to_string()))?;
+            let item_res = res?;
+            completed += 1;
+            let _ = app.emit(
+                "cleaner-batch-progress",
+                CleanerBatchProgressEvent {
+                    serial: serial.to_string(),
+                    completed,
+                    total,
+                    package_name: item_res.package_name.clone(),
+                    action: item_res.action,
+                    ok: item_res.ok,
+                    message: item_res.message.clone(),
+                    phase: if completed >= total {
+                        "done".to_string()
+                    } else {
+                        "running".to_string()
+                    },
+                },
+            );
+            ordered_results[idx] = Some(item_res);
+        }
+    } else {
+        for (idx, item) in items.into_iter().enumerate() {
+            if cancel_token.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+
+            let item_res = match execute_cleaner_action(
+                serial,
+                &item.package_name,
+                item.action,
+                item.is_system,
+                item.is_uninstalled_for_user,
+                backup_dir,
+                cancel_token,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(err) => CleanerActionItemResult {
+                    package_name: item.package_name,
+                    action: item.action,
+                    ok: false,
+                    message: err.to_string(),
+                    backup_paths: Vec::new(),
+                },
+            };
+
+            completed += 1;
+            let _ = app.emit(
+                "cleaner-batch-progress",
+                CleanerBatchProgressEvent {
+                    serial: serial.to_string(),
+                    completed,
+                    total,
+                    package_name: item_res.package_name.clone(),
+                    action: item_res.action,
+                    ok: item_res.ok,
+                    message: item_res.message.clone(),
+                    phase: if completed >= total {
+                        "done".to_string()
+                    } else {
+                        "running".to_string()
+                    },
+                },
+            );
+            ordered_results[idx] = Some(item_res);
         }
     }
 
-    Ok(results)
+    Ok(ordered_results.into_iter().flatten().collect())
 }
 
 /// Trim all app caches across the device without root.

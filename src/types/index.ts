@@ -473,6 +473,8 @@ export interface AppCleanerEntry {
   isSystem: boolean;
   isDisabled: boolean;
   isUninstalledForUser: boolean;
+  hasLauncher: boolean;
+  isInternalModule: boolean;
   installSource: InstallSource;
   installerPackage: string;
   apkBytes: number;
@@ -515,4 +517,24 @@ export interface CleanerActionItemResult {
   ok: boolean;
   message: string;
   backupPaths: string[];
+}
+
+export interface CleanerBatchProgressEvent {
+  serial: string;
+  completed: number;
+  total: number;
+  packageName: string;
+  action: CleanerAction;
+  ok: boolean;
+  message: string;
+  phase: "running" | "done";
+}
+
+export interface AppPreviewInfo {
+  packageName: string;
+  appName: string | null;
+  iconDataUrl: string | null;
+  versionName: string | null;
+  firstInstallTime: string | null;
+  lastUpdateTime: string | null;
 }
