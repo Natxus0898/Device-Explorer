@@ -109,7 +109,6 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
   tab,
 }) => {
   const settings = useExplorerStore((s) => s.settings);
-  const panels = useExplorerStore((s) => s.panels);
   const devices = useExplorerStore((s) => s.devices);
   const activePanelId = useExplorerStore((s) => s.activePanelId);
   const clipboard = useExplorerStore((s) => s.clipboard);
@@ -207,9 +206,13 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.listDirectory(panel.serial, dir, panel.useRoot);
+        const key = `${panel.serial}|${panel.useRoot ? "1" : "0"}|${dir}`;
+        const cached = useExplorerStore.getState().dirCache[key];
+        const entries = cached
+          ? cached.entries
+          : (await api.listDirectory(panel.serial, dir, panel.useRoot)).entries;
         if (cancelled) return;
-        const match = res.entries.find(
+        const match = entries.find(
           (e) => e.isDir && e.name.toLowerCase().startsWith(prefix)
         );
         if (match) {
@@ -281,6 +284,13 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
     () => selectedItems.reduce((sum, e) => sum + (e.isDir ? 0 : e.size), 0),
     [selectedItems]
   );
+
+  const cutPathSet = useMemo(() => {
+    if (clipboard?.mode !== "cut" || clipboard.sourceSerial !== panel.serial) {
+      return null;
+    }
+    return new Set(clipboard.items.map((i) => i.path));
+  }, [clipboard, panel.serial]);
 
   const breadcrumbs = useMemo(() => {
     const segs = tab.path.split("/").filter(Boolean);
@@ -363,7 +373,9 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
     }
   };
 
-  const otherPanels = panels.filter((p) => p.id !== panel.id);
+  const otherPanels = contextMenu
+    ? useExplorerStore.getState().panels.filter((p) => p.id !== panel.id)
+    : [];
 
   const sortIndicator = (key: TabState["sortKey"]) => {
     if (tab.sortKey !== key) return null;
@@ -686,10 +698,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
               if (!entry) return null;
               const isSelected = selectedSet.has(entry.path);
               const isHighlighted = tab.highlightPath === entry.path;
-              const isCut =
-                clipboard?.mode === "cut" &&
-                clipboard.sourceSerial === panel.serial &&
-                clipboard.items.some((i) => i.path === entry.path);
+              const isCut = cutPathSet ? cutPathSet.has(entry.path) : false;
               const isDropOver = entry.isDir && dropTargetPath === entry.path;
 
               return (

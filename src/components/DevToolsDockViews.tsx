@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownToLine,
@@ -83,6 +84,69 @@ const SHELL_PRESETS = [
   "df -h",
 ];
 
+const ShellTranscriptList = React.memo<{
+  entries: ShellTranscriptItem[];
+  onCopyOutput: (stdout: string) => void;
+}>(({ entries, onCopyOutput }) => {
+  if (entries.length === 0) {
+    return (
+      <div className="py-12 text-center text-xs font-sans text-zinc-400 dark:text-zinc-500">
+        Run any ADB shell command below. Use <kbd className="px-1 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-[10px]">↑</kbd> / <kbd className="px-1 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-[10px]">↓</kbd> for command history.
+      </div>
+    );
+  }
+  return (
+    <>
+      {entries.map((entry) => (
+        <div
+          key={entry.id}
+          className="rounded-lg bg-white dark:bg-[#121216] border border-zinc-200 dark:border-zinc-800/90 overflow-hidden"
+        >
+          <div className="px-2.5 py-1.5 bg-zinc-50 dark:bg-[#18181b] border-b border-zinc-200/80 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`font-bold shrink-0 ${
+                  entry.useRoot ? "text-amber-500" : "text-indigo-500"
+                }`}
+              >
+                {entry.useRoot ? "#" : "$"}
+              </span>
+              <span className="text-zinc-900 dark:text-zinc-100 truncate font-medium">
+                {entry.command}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0 font-sans">
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
+                  entry.exitCode === 0
+                    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                    : "bg-rose-500/15 text-rose-500"
+                }`}
+              >
+                exit {entry.exitCode}
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500">
+                {entry.elapsedMs}ms
+              </span>
+              <button
+                type="button"
+                onClick={() => onCopyOutput(entry.stdout)}
+                className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+                title="Copy output"
+              >
+                <Copy className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+          <pre className="p-2.5 text-[11px] leading-relaxed text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-all max-h-80 overflow-y-auto">
+            {entry.stdout || "(no output)"}
+          </pre>
+        </div>
+      ))}
+    </>
+  );
+});
+
 export const ShellDockView: React.FC = () => {
   const { onlineDevices, defaultSerial, activePanel } = useTargetDevice();
   const addToast = useExplorerStore((s) => s.addToast);
@@ -162,6 +226,15 @@ export const ShellDockView: React.FC = () => {
     addToast("success", "Copied shell transcript");
   };
 
+  const handleCopyEntryOutput = useCallback(
+    (stdout: string) => {
+      void navigator.clipboard.writeText(stdout).then(() => {
+        addToast("success", "Copied output");
+      });
+    },
+    [addToast]
+  );
+
   return (
     <div className="h-full flex flex-col">
       {/* Header controls */}
@@ -233,61 +306,7 @@ export const ShellDockView: React.FC = () => {
 
       {/* Output Transcript */}
       <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5 bg-zinc-100/60 dark:bg-[#09090b] font-mono text-[11px]">
-        {entries.length === 0 ? (
-          <div className="py-12 text-center text-xs font-sans text-zinc-400 dark:text-zinc-500">
-            Run any ADB shell command below. Use <kbd className="px-1 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-[10px]">↑</kbd> / <kbd className="px-1 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-[10px]">↓</kbd> for command history.
-          </div>
-        ) : (
-          entries.map((entry) => (
-            <div
-              key={entry.id}
-              className="rounded-lg bg-white dark:bg-[#121216] border border-zinc-200 dark:border-zinc-800/90 overflow-hidden"
-            >
-              <div className="px-2.5 py-1.5 bg-zinc-50 dark:bg-[#18181b] border-b border-zinc-200/80 dark:border-zinc-800/80 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span
-                    className={`font-bold shrink-0 ${
-                      entry.useRoot ? "text-amber-500" : "text-indigo-500"
-                    }`}
-                  >
-                    {entry.useRoot ? "#" : "$"}
-                  </span>
-                  <span className="text-zinc-900 dark:text-zinc-100 truncate font-medium">
-                    {entry.command}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0 font-sans">
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
-                      entry.exitCode === 0
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                        : "bg-rose-500/15 text-rose-500"
-                    }`}
-                  >
-                    exit {entry.exitCode}
-                  </span>
-                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500">
-                    {entry.elapsedMs}ms
-                  </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await navigator.clipboard.writeText(entry.stdout);
-                      addToast("success", "Copied output");
-                    }}
-                    className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
-                    title="Copy output"
-                  >
-                    <Copy className="w-3 h-3" />
-                  </button>
-                </div>
-              </div>
-              <pre className="p-2.5 text-[11px] leading-relaxed text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-all max-h-80 overflow-y-auto">
-                {entry.stdout || "(no output)"}
-              </pre>
-            </div>
-          ))
-        )}
+        <ShellTranscriptList entries={entries} onCopyOutput={handleCopyEntryOutput} />
         <div ref={outputEndRef} />
       </div>
 
@@ -496,11 +515,18 @@ export const LogcatDockView: React.FC = () => {
     });
   }, [lines, enabledLevels, keyword]);
 
+  const logVirtualizer = useVirtualizer({
+    count: filteredLines.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 20,
+    overscan: 20,
+  });
+
   useEffect(() => {
-    if (autoScroll && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (autoScroll && filteredLines.length > 0) {
+      logVirtualizer.scrollToIndex(filteredLines.length - 1, { align: "end" });
     }
-  }, [filteredLines, autoScroll]);
+  }, [filteredLines.length, autoScroll, logVirtualizer]);
 
   const stopStream = async () => {
     if (streamIdRef.current) {
@@ -727,14 +753,35 @@ export const LogcatDockView: React.FC = () => {
               : "Click Start to stream live logcat from the device."}
           </div>
         ) : (
-          filteredLines.map((l) => (
-            <div
-              key={l.id}
-              className={`whitespace-pre-wrap break-all px-1 py-[1px] hover:bg-zinc-100 dark:hover:bg-zinc-900/70 rounded ${LEVEL_STYLES[l.level].text}`}
-            >
-              {l.raw}
-            </div>
-          ))
+          <div
+            style={{
+              height: `${logVirtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {logVirtualizer.getVirtualItems().map((vRow) => {
+              const l = filteredLines[vRow.index];
+              if (!l) return null;
+              return (
+                <div
+                  key={l.id}
+                  data-index={vRow.index}
+                  ref={logVirtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className={`whitespace-pre-wrap break-all px-1 py-[1px] hover:bg-zinc-100 dark:hover:bg-zinc-900/70 rounded ${LEVEL_STYLES[l.level].text}`}
+                >
+                  {l.raw}
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>
@@ -747,6 +794,8 @@ export const LogcatDockView: React.FC = () => {
 
 type PkgFilter = "user" | "system" | "disabled" | "all";
 
+const packagesCache = new Map<string, PackageInfo[]>();
+
 export const AppsDockView: React.FC = () => {
   const { onlineDevices, defaultSerial, activePanel } = useTargetDevice();
   const addToast = useExplorerStore((s) => s.addToast);
@@ -756,12 +805,16 @@ export const AppsDockView: React.FC = () => {
   const [serial, setSerial] = useState(defaultSerial);
   const [filter, setFilter] = useState<PkgFilter>("user");
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [loading, setLoading] = useState(false);
-  const [packages, setPackages] = useState<PackageInfo[]>([]);
+  const [allPackages, setAllPackages] = useState<PackageInfo[]>(() =>
+    defaultSerial ? packagesCache.get(defaultSerial) ?? [] : []
+  );
   const [expandedPkg, setExpandedPkg] = useState<string | null>(null);
   const [detailsMap, setDetailsMap] = useState<Record<string, PackageDetails>>({});
   const [loadingDetail, setLoadingDetail] = useState<string | null>(null);
   const [busyPkg, setBusyPkg] = useState<string | null>(null);
+  const pkgScrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (defaultSerial && (!serial || !onlineDevices.some((d) => d.serial === serial))) {
@@ -769,33 +822,69 @@ export const AppsDockView: React.FC = () => {
     }
   }, [defaultSerial, onlineDevices, serial]);
 
-  const fetchPackages = async (targetSerial = serial, targetFilter = filter) => {
-    if (!targetSerial) return;
-    setLoading(true);
-    try {
-      const list = await api.listPackages(targetSerial, targetFilter);
-      setPackages(list);
-    } catch (err) {
-      addToast("error", `Failed to list packages: ${String(err)}`);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const fetchPackages = useCallback(
+    async (targetSerial = serial, forceRefresh = false) => {
+      if (!targetSerial) return;
+      if (!forceRefresh) {
+        const cached = packagesCache.get(targetSerial);
+        if (cached) {
+          setAllPackages(cached);
+          return;
+        }
+      }
+      setLoading(true);
+      try {
+        const list = await api.listPackages(targetSerial, "all");
+        packagesCache.set(targetSerial, list);
+        setAllPackages(list);
+      } catch (err) {
+        addToast("error", `Failed to list packages: ${String(err)}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [serial, addToast]
+  );
 
   useEffect(() => {
-    if (serial) void fetchPackages(serial, filter);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serial, filter]);
+    setDetailsMap({});
+    setExpandedPkg(null);
+    if (!serial) {
+      setAllPackages([]);
+      return;
+    }
+    const cached = packagesCache.get(serial);
+    if (cached) {
+      setAllPackages(cached);
+    } else {
+      setAllPackages([]);
+      void fetchPackages(serial, false);
+    }
+  }, [serial, fetchPackages]);
 
   const visiblePackages = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return packages;
-    return packages.filter(
-      (p) =>
-        p.packageName.toLowerCase().includes(q) ||
-        p.apkPath.toLowerCase().includes(q)
-    );
-  }, [packages, query]);
+    const q = deferredQuery.trim().toLowerCase();
+    return allPackages.filter((p) => {
+      if (filter === "user" && p.isSystem) return false;
+      if (filter === "system" && !p.isSystem) return false;
+      if (filter === "disabled" && !p.isDisabled) return false;
+      if (
+        q &&
+        !p.packageName.toLowerCase().includes(q) &&
+        !p.apkPath.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [allPackages, filter, deferredQuery]);
+
+  const pkgVirtualizer = useVirtualizer({
+    count: visiblePackages.length,
+    getScrollElement: () => pkgScrollRef.current,
+    estimateSize: () => 36,
+    overscan: 12,
+  });
 
   const runAction = async (
     pkg: PackageInfo,
@@ -806,7 +895,7 @@ export const AppsDockView: React.FC = () => {
       const out = await api.packageAction(serial, pkg.packageName, action);
       addToast("success", `${action.replace("_", " ")}: ${pkg.packageName}${out ? ` (${out.trim()})` : ""}`);
       if (action === "uninstall" || action === "disable" || action === "enable") {
-        await fetchPackages(serial, filter);
+        await fetchPackages(serial, true);
       }
     } catch (err) {
       addToast("error", `Action failed: ${String(err)}`);
@@ -862,7 +951,7 @@ export const AppsDockView: React.FC = () => {
           <button
             type="button"
             disabled={loading || !serial}
-            onClick={() => void fetchPackages()}
+            onClick={() => void fetchPackages(serial, true)}
             className="h-7 px-2 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
             title="Refresh packages"
           >
@@ -907,7 +996,10 @@ export const AppsDockView: React.FC = () => {
       </div>
 
       {/* Package list */}
-      <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-zinc-200/60 dark:divide-zinc-800/60">
+      <div
+        ref={pkgScrollRef}
+        className="flex-1 min-h-0 overflow-y-auto"
+      >
         {!serial ? (
           <div className="p-8 text-center text-xs text-zinc-500">
             Connect a device to manage installed apps.
@@ -917,13 +1009,34 @@ export const AppsDockView: React.FC = () => {
             No matching packages found.
           </div>
         ) : (
-          visiblePackages.map((pkg) => {
-            const isOpen = expandedPkg === pkg.packageName;
-            const detail = detailsMap[pkg.packageName];
-            const isBusy = busyPkg === pkg.packageName;
+          <div
+            style={{
+              height: `${pkgVirtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {pkgVirtualizer.getVirtualItems().map((vRow) => {
+              const pkg = visiblePackages[vRow.index];
+              if (!pkg) return null;
+              const isOpen = expandedPkg === pkg.packageName;
+              const detail = detailsMap[pkg.packageName];
+              const isBusy = busyPkg === pkg.packageName;
 
-            return (
-              <div key={pkg.packageName} className="bg-white dark:bg-[#111114]">
+              return (
+                <div
+                  key={pkg.packageName}
+                  data-index={vRow.index}
+                  ref={pkgVirtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className="bg-white dark:bg-[#111114] border-b border-zinc-200/60 dark:border-zinc-800/60"
+                >
                 <button
                   type="button"
                   onClick={() => {
@@ -1083,9 +1196,10 @@ export const AppsDockView: React.FC = () => {
                     </div>
                   </div>
                 )}
-              </div>
-            );
-          })
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
   BatteryCharging,
@@ -70,19 +71,43 @@ export const RightDock: React.FC = () => {
   const setDockWidth = useExplorerStore((s) => s.setDockWidth);
   const setDockFullWidth = useExplorerStore((s) => s.setDockFullWidth);
   const [resizing, setResizing] = useState(false);
+  const [liveWidth, setLiveWidth] = useState<number | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current);
+      }
+    };
+  }, []);
 
   const handleResizeStart = (e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
     const startWidth = dockWidth;
+    let latestWidth = startWidth;
     setResizing(true);
+    setLiveWidth(startWidth);
 
     const onMove = (ev: MouseEvent) => {
       const delta = startX - ev.clientX;
-      setDockWidth(startWidth + delta);
+      latestWidth = Math.max(320, Math.min(1200, Math.round(startWidth + delta)));
+      if (resizeRafRef.current === null) {
+        resizeRafRef.current = requestAnimationFrame(() => {
+          resizeRafRef.current = null;
+          setLiveWidth(latestWidth);
+        });
+      }
     };
     const onUp = () => {
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
       setResizing(false);
+      setLiveWidth(null);
+      setDockWidth(latestWidth);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -94,10 +119,11 @@ export const RightDock: React.FC = () => {
 
   const meta = DOCK_META[rightDock];
   const ActiveIcon = meta.icon;
+  const displayedWidth = liveWidth ?? dockWidth;
 
   return (
     <aside
-      style={dockFullWidth ? undefined : { width: `${dockWidth}px` }}
+      style={dockFullWidth ? undefined : { width: `${displayedWidth}px` }}
       className={`relative ${
         dockFullWidth ? "flex-1 min-w-0" : "shrink-0"
       } h-full flex flex-col bg-zinc-50 dark:bg-[#111114] border-l border-zinc-200 dark:border-zinc-800/90 overflow-hidden`}
@@ -194,6 +220,14 @@ const SearchDockView: React.FC = () => {
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<SearchHitEvent[]>([]);
   const searchIdRef = useRef<string | null>(null);
+  const hitsScrollRef = useRef<HTMLDivElement>(null);
+
+  const hitsVirtualizer = useVirtualizer({
+    count: hits.length,
+    getScrollElement: () => hitsScrollRef.current,
+    estimateSize: () => 46,
+    overscan: 12,
+  });
 
   useEffect(() => {
     if (!serial && onlineDevices.length > 0) {
@@ -403,36 +437,59 @@ const SearchDockView: React.FC = () => {
       </div>
 
       {/* Streaming Results */}
-      <div className="flex-1 overflow-y-auto divide-y divide-zinc-200/50 dark:divide-zinc-800/50">
+      <div
+        ref={hitsScrollRef}
+        className="flex-1 min-h-0 overflow-y-auto"
+      >
         {hits.length === 0 && !searching ? (
           <div className="p-8 text-center text-xs text-zinc-400 dark:text-zinc-500">
             Double-click any search hit to jump straight to its folder.
           </div>
         ) : (
-          hits.map((hit, idx) => (
-            <div
-              key={`${hit.path}-${idx}`}
-              onDoubleClick={() =>
-                navigateToSearchHit(serial, hit.path, hit.isDir)
-              }
-              className="px-3 py-2 hover:bg-indigo-500/10 cursor-pointer transition-colors"
-              title={hit.path}
-            >
-              <div className="flex items-center gap-1.5">
-                {hit.isDir ? (
-                  <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                ) : (
-                  <File className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                )}
-                <span className="text-xs font-medium text-zinc-800 dark:text-zinc-100 truncate">
-                  {hit.name}
-                </span>
-              </div>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono truncate mt-0.5 pl-5">
-                {hit.path}
-              </p>
-            </div>
-          ))
+          <div
+            style={{
+              height: `${hitsVirtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {hitsVirtualizer.getVirtualItems().map((vRow) => {
+              const hit = hits[vRow.index];
+              if (!hit) return null;
+              return (
+                <div
+                  key={`${hit.path}-${vRow.index}`}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    height: `${vRow.size}px`,
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  onDoubleClick={() =>
+                    navigateToSearchHit(serial, hit.path, hit.isDir)
+                  }
+                  className="px-3 py-2 border-b border-zinc-200/50 dark:border-zinc-800/50 hover:bg-indigo-500/10 cursor-pointer transition-colors"
+                  title={hit.path}
+                >
+                  <div className="flex items-center gap-1.5">
+                    {hit.isDir ? (
+                      <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    ) : (
+                      <File className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                    )}
+                    <span className="text-xs font-medium text-zinc-800 dark:text-zinc-100 truncate">
+                      {hit.name}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono truncate mt-0.5 pl-5">
+                    {hit.path}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>
@@ -913,7 +970,7 @@ const PreviewDockView: React.FC = () => {
             <div className="flex items-center justify-between text-[11px] text-zinc-500 tabular-nums shrink-0">
               <span>{data.mime}</span>
               <span>
-                {formatBytes(editing ? new TextEncoder().encode(draft).length : data.size)}
+                {editing ? `${draft.length} chars` : formatBytes(data.size)}
                 {data.truncated && !editing ? " (truncated)" : ""}
               </span>
             </div>

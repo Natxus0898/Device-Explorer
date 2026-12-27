@@ -235,8 +235,11 @@ fn extract_xapk_safely(
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut out_file = File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        let out_file = File::create(&out_path)?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        std::io::copy(&mut entry, &mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
 
         let lower_name = enclosed
             .file_name()
@@ -288,12 +291,30 @@ async fn run_adb_install_cmd(
         .spawn()
         .map_err(|e| AppError::Adb(format!("Failed to launch `adb install`: {}", e)))?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
+        }
+        buf
+    });
 
     let status = tokio::select! {
         _ = cancel_token.cancelled() => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             return Err(AppError::Cancelled);
         }
         res = child.wait() => {
@@ -301,14 +322,8 @@ async fn run_adb_install_cmd(
         }
     };
 
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    if let Some(ref mut out) = stdout_pipe {
-        let _ = tokio::io::AsyncReadExt::read_to_end(out, &mut stdout_bytes).await;
-    }
-    if let Some(ref mut err) = stderr_pipe {
-        let _ = tokio::io::AsyncReadExt::read_to_end(err, &mut stderr_bytes).await;
-    }
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
 
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);

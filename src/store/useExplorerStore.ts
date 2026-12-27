@@ -1575,12 +1575,14 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
 
 // Automatically persist open tabs per device & sidebar state across restarts
 let persistTimer: number | null = null;
+let lastPersistedRef = "";
 useExplorerStore.subscribe((state, prev) => {
   if (state.panels === prev.panels || state.panels.length === 0) return;
   if (persistTimer !== null) window.clearTimeout(persistTimer);
   persistTimer = window.setTimeout(() => {
+    const currentPanels = useExplorerStore.getState().panels;
     const tabsBySerial: Record<string, { paths: string[]; activeIndex: number }> = {};
-    for (const p of useExplorerStore.getState().panels) {
+    for (const p of currentPanels) {
       const paths = p.tabs.map((t) => t.path).filter(Boolean);
       if (paths.length > 0) {
         const activeIdx = Math.max(
@@ -1590,13 +1592,15 @@ useExplorerStore.subscribe((state, prev) => {
         tabsBySerial[p.serial] = { paths, activeIndex: activeIdx };
       }
     }
-    const singlePanel = useExplorerStore.getState().panels.length === 1;
-    savePersistedWorkspace({
+    const singlePanel = currentPanels.length === 1;
+    const patch: Partial<PersistedWorkspace> = {
       tabsBySerial,
-      ...(singlePanel
-        ? { sidebarOpen: useExplorerStore.getState().panels[0].sidebarOpen }
-        : {}),
-    });
+      ...(singlePanel ? { sidebarOpen: currentPanels[0].sidebarOpen } : {}),
+    };
+    const snapshot = JSON.stringify(patch);
+    if (snapshot === lastPersistedRef) return;
+    lastPersistedRef = snapshot;
+    savePersistedWorkspace(patch);
   }, 300);
 });
 

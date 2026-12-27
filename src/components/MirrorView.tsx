@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useExplorerStore } from "../store/useExplorerStore";
-import type { DisplayInfo, MirrorFrameEvent } from "../types";
+import type { DisplayInfo } from "../types";
 
 export interface MirrorViewProps {
   serial?: string;
@@ -29,7 +29,12 @@ export interface MirrorViewProps {
 
 type StreamMode = "h264" | "png";
 type ResolutionOption = 720 | 1080 | 0;
-type BitrateOption = 2 | 4 | 8;
+type BitrateOption = 4 | 8 | 12 | 20;
+
+const FLAG_KEY_FRAME = 0x01;
+const FLAG_PNG = 0x02;
+const FLAG_DONE = 0x04;
+const FLAG_ERROR = 0x08;
 
 interface TouchRipple {
   id: number;
@@ -47,6 +52,7 @@ interface PointerDragState {
   startDevX: number;
   startDevY: number;
   startTime: number;
+  lastMoveTime: number;
 }
 
 const SPECIAL_KEY_MAP: Record<string, number> = {
@@ -69,16 +75,6 @@ function hasWebCodecsSupport(): boolean {
     "VideoDecoder" in window &&
     "EncodedVideoChunk" in window
   );
-}
-
-function base64ToUint8Array(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const len = bin.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i += 1) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return bytes;
 }
 
 /**
@@ -162,13 +158,12 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   const [mode, setMode] = useState<StreamMode>(() =>
     webCodecsSupported ? "h264" : "png"
   );
-  const [maxSize, setMaxSize] = useState<ResolutionOption>(720);
-  const [bitrate, setBitrate] = useState<BitrateOption>(4);
+  const [maxSize, setMaxSize] = useState<ResolutionOption>(1080);
+  const [bitrate, setBitrate] = useState<BitrateOption>(8);
 
   const [streaming, setStreaming] = useState(false);
   const [starting, setStarting] = useState(false);
   const [activeCodec, setActiveCodec] = useState<"h264" | "png" | null>(null);
-  const [fps, setFps] = useState(0);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [displayInfo, setDisplayInfo] = useState<DisplayInfo | null>(null);
@@ -181,11 +176,14 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   const [capturingPng, setCapturingPng] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const fpsBadgeRef = useRef<HTMLSpanElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const streamIdRef = useRef<string | null>(null);
+  const streamGenRef = useRef<number>(0);
   const startingRef = useRef<boolean>(false);
-  const pendingFramesRef = useRef<MirrorFrameEvent[]>([]);
-  const unlistenRef = useRef<(() => void) | null>(null);
+  const hasFrameRef = useRef<boolean>(false);
+  const activeCodecRef = useRef<"h264" | "png" | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
   const decoderCodecRef = useRef<string | null>(null);
   const gotKeyFrameRef = useRef<boolean>(false);
@@ -194,6 +192,8 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   const dragRef = useRef<PointerDragState | null>(null);
   const wheelLockRef = useRef<number>(0);
   const rippleIdRef = useRef<number>(0);
+  const typeBufferRef = useRef<string>("");
+  const typeTimerRef = useRef<number | null>(null);
 
   const pushRipple = useCallback(
     (ripple: Omit<TouchRipple, "id">) => {
@@ -206,6 +206,23 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     []
   );
 
+  const getCanvasCtx = useCallback((canvas: HTMLCanvasElement) => {
+    if (!ctxRef.current || ctxRef.current.canvas !== canvas) {
+      ctxRef.current = canvas.getContext("2d", {
+        alpha: false,
+        desynchronized: true,
+      });
+    }
+    return ctxRef.current;
+  }, []);
+
+  const markFrameReady = useCallback(() => {
+    if (!hasFrameRef.current) {
+      hasFrameRef.current = true;
+      setHasFrame(true);
+    }
+  }, []);
+
   const recordFrameTick = useCallback(() => {
     const now = performance.now();
     const arr = frameTimestampsRef.current;
@@ -214,8 +231,29 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     while (arr.length > 0 && arr[0] < cutoff) {
       arr.shift();
     }
-    setFps(arr.length);
   }, []);
+
+  // Update FPS badge via DOM ref at 2 Hz — zero per-frame React re-renders
+  useEffect(() => {
+    if (!streaming) {
+      if (fpsBadgeRef.current) {
+        fpsBadgeRef.current.textContent = "IDLE";
+      }
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const arr = frameTimestampsRef.current;
+      const cutoff = now - 1000;
+      while (arr.length > 0 && arr[0] < cutoff) {
+        arr.shift();
+      }
+      if (fpsBadgeRef.current) {
+        fpsBadgeRef.current.textContent = `${arr.length} FPS`;
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [streaming]);
 
   const closeDecoder = useCallback(() => {
     const dec = decoderRef.current;
@@ -261,10 +299,10 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
                 canvas.height = h;
                 setStreamResolution({ w, h });
               }
-              const ctx = canvas.getContext("2d", { alpha: false });
+              const ctx = getCanvasCtx(canvas);
               if (ctx) {
                 ctx.drawImage(frame, 0, 0, w, h);
-                setHasFrame(true);
+                markFrameReady();
                 recordFrameTick();
               }
             }
@@ -281,6 +319,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
       try {
         dec.configure({
           codec: codecString,
+          hardwareAcceleration: "prefer-hardware",
           optimizeForLatency: true,
         });
         decoderRef.current = dec;
@@ -290,6 +329,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
         try {
           dec.configure({
             codec: "avc1.42001f",
+            hardwareAcceleration: "prefer-hardware",
             optimizeForLatency: true,
           });
           decoderRef.current = dec;
@@ -308,17 +348,14 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
         }
       }
     },
-    [closeDecoder, recordFrameTick]
+    [closeDecoder, getCanvasCtx, markFrameReady, recordFrameTick]
   );
 
-  const renderPngFrame = useCallback(
-    (ev: MirrorFrameEvent) => {
+  const renderPngPayload = useCallback(
+    (buf: ArrayBuffer) => {
       if (pngDecodingRef.current) return;
       pngDecodingRef.current = true;
-      const bytes = base64ToUint8Array(ev.data);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy.buffer], { type: "image/png" });
+      const blob = new Blob([new Uint8Array(buf, 17)], { type: "image/png" });
 
       createImageBitmap(blob)
         .then((bitmap) => {
@@ -330,10 +367,10 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
               canvas.height = bitmap.height;
               setStreamResolution({ w: bitmap.width, h: bitmap.height });
             }
-            const ctx = canvas.getContext("2d", { alpha: false });
+            const ctx = getCanvasCtx(canvas);
             if (ctx) {
               ctx.drawImage(bitmap, 0, 0);
-              setHasFrame(true);
+              markFrameReady();
               recordFrameTick();
             }
           } finally {
@@ -347,56 +384,77 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
           pngDecodingRef.current = false;
         });
     },
-    [recordFrameTick]
+    [getCanvasCtx, markFrameReady, recordFrameTick]
   );
 
-  const processFrameEvent = useCallback(
-    (ev: MirrorFrameEvent) => {
-      if (ev.error) {
-        setStreamError(ev.error);
+  const handleBinaryFrame = useCallback(
+    (gen: number, buf: ArrayBuffer) => {
+      if (gen !== streamGenRef.current) return;
+      if (buf.byteLength < 17) return;
+
+      const view = new DataView(buf);
+      const flags = view.getUint8(0);
+      const timestampMs =
+        view.getUint32(9, true) + view.getUint32(13, true) * 4294967296;
+
+      const isKeyFlag = (flags & FLAG_KEY_FRAME) !== 0;
+      const isPng = (flags & FLAG_PNG) !== 0;
+      const isDone = (flags & FLAG_DONE) !== 0;
+      const isError = (flags & FLAG_ERROR) !== 0;
+      const payload = new Uint8Array(buf, 17);
+
+      if (isError && payload.byteLength > 0) {
+        setStreamError(new TextDecoder().decode(payload));
       }
-      if (ev.done) {
+
+      if (isDone) {
         setStreaming(false);
         setStarting(false);
         startingRef.current = false;
         streamIdRef.current = null;
-        setFps(0);
+        frameTimestampsRef.current = [];
+        if (fpsBadgeRef.current) {
+          fpsBadgeRef.current.textContent = "IDLE";
+        }
         closeDecoder();
         return;
       }
-      if (!ev.data) return;
 
-      setActiveCodec(ev.codec);
+      if (payload.byteLength === 0) return;
 
-      if (ev.codec === "png" || !hasWebCodecsSupport()) {
-        renderPngFrame(ev);
+      const nextCodec: "h264" | "png" = isPng ? "png" : "h264";
+      if (activeCodecRef.current !== nextCodec) {
+        activeCodecRef.current = nextCodec;
+        setActiveCodec(nextCodec);
+      }
+
+      if (isPng || !hasWebCodecsSupport()) {
+        renderPngPayload(buf);
         return;
       }
 
-      const bytes = base64ToUint8Array(ev.data);
-      if (bytes.byteLength === 0) return;
-
-      const isKey = ev.isKeyFrame || containsIdrOrSps(bytes);
+      const isKey = isKeyFlag || containsIdrOrSps(payload);
       if (!gotKeyFrameRef.current && !isKey) {
         return;
       }
 
       const detectedCodec =
-        extractAvcCodecFromAnnexB(bytes) ||
+        extractAvcCodecFromAnnexB(payload) ||
         decoderCodecRef.current ||
         "avc1.42001f";
       const dec = ensureDecoder(detectedCodec);
       if (!dec || dec.state !== "configured") return;
 
-      if (dec.decodeQueueSize > 8 && !isKey) {
+      // Drop stale delta frames aggressively so displayed video is always freshest
+      if (dec.decodeQueueSize > 2 && !isKey) {
         return;
       }
 
       try {
         const chunk = new EncodedVideoChunk({
           type: isKey ? "key" : "delta",
-          timestamp: Math.max(0, Math.round(ev.timestampMs * 1000)),
-          data: bytes,
+          timestamp: Math.max(0, Math.round(timestampMs * 1000)),
+          data: payload,
         });
         dec.decode(chunk);
         if (isKey) {
@@ -406,25 +464,22 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
         gotKeyFrameRef.current = false;
       }
     },
-    [closeDecoder, ensureDecoder, renderPngFrame]
+    [closeDecoder, ensureDecoder, renderPngPayload]
   );
 
   const stopStream = useCallback(async () => {
+    streamGenRef.current += 1;
     const sid = streamIdRef.current;
     streamIdRef.current = null;
     startingRef.current = false;
-    pendingFramesRef.current = [];
     frameTimestampsRef.current = [];
-
-    if (unlistenRef.current) {
-      unlistenRef.current();
-      unlistenRef.current = null;
-    }
 
     closeDecoder();
     setStreaming(false);
     setStarting(false);
-    setFps(0);
+    if (fpsBadgeRef.current) {
+      fpsBadgeRef.current.textContent = "IDLE";
+    }
 
     if (sid) {
       try {
@@ -441,10 +496,10 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
       return;
     }
     await stopStream();
+    const gen = ++streamGenRef.current;
     setStreamError(null);
     setStarting(true);
     startingRef.current = true;
-    pendingFramesRef.current = [];
     gotKeyFrameRef.current = false;
     frameTimestampsRef.current = [];
 
@@ -461,22 +516,14 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
         .then((info) => setDisplayInfo(info))
         .catch(() => {});
 
-      const unlisten = await api.onMirrorFrame((ev) => {
-        const curId = streamIdRef.current;
-        if (curId) {
-          if (ev.streamId === curId) {
-            processFrameEvent(ev);
-          }
-        } else if (startingRef.current) {
-          if (pendingFramesRef.current.length < 60) {
-            pendingFramesRef.current.push(ev);
-          }
-        }
-      });
-      unlistenRef.current = unlisten;
-
-      const sid = await api.startMirror(serial, effectiveMode, maxSize, bitrate);
-      if (!startingRef.current) {
+      const sid = await api.startMirror(
+        serial,
+        effectiveMode,
+        maxSize,
+        bitrate,
+        (buf) => handleBinaryFrame(gen, buf)
+      );
+      if (!startingRef.current || gen !== streamGenRef.current) {
         await api.stopMirror(sid).catch(() => {});
         return;
       }
@@ -485,23 +532,12 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
       startingRef.current = false;
       setStarting(false);
       setStreaming(true);
+      activeCodecRef.current = effectiveMode;
       setActiveCodec(effectiveMode);
-
-      const buffered = pendingFramesRef.current;
-      pendingFramesRef.current = [];
-      for (const ev of buffered) {
-        if (ev.streamId === sid) {
-          processFrameEvent(ev);
-        }
-      }
     } catch (err) {
       startingRef.current = false;
       setStarting(false);
       setStreaming(false);
-      if (unlistenRef.current) {
-        unlistenRef.current();
-        unlistenRef.current = null;
-      }
       const msg = String(err);
       setStreamError(msg);
       addToast("error", `Mirror failed: ${msg}`);
@@ -509,9 +545,9 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   }, [
     addToast,
     bitrate,
+    handleBinaryFrame,
     maxSize,
     mode,
-    processFrameEvent,
     serial,
     stopStream,
     webCodecsSupported,
@@ -520,6 +556,13 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   // Fetch display info when serial changes, and stop any previous stream
   useEffect(() => {
     void stopStream();
+    if (typeTimerRef.current !== null) {
+      window.clearTimeout(typeTimerRef.current);
+      typeTimerRef.current = null;
+    }
+    typeBufferRef.current = "";
+    hasFrameRef.current = false;
+    activeCodecRef.current = null;
     setHasFrame(false);
     setStreamResolution(null);
     setStreamError(null);
@@ -544,6 +587,11 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      if (typeTimerRef.current !== null) {
+        window.clearTimeout(typeTimerRef.current);
+        typeTimerRef.current = null;
+      }
+      typeBufferRef.current = "";
       void stopStream();
     };
   }, [stopStream]);
@@ -585,17 +633,34 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     if (!mapped) return;
 
     e.currentTarget.setPointerCapture(e.pointerId);
+    const now = performance.now();
     dragRef.current = {
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
       startDevX: mapped.devX,
       startDevY: mapped.devY,
-      startTime: performance.now(),
+      startTime: now,
+      lastMoveTime: now,
     };
+
+    api.mirrorTouchEvent(serial, "down", mapped.devX, mapped.devY).catch(() => {});
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || !serial) return;
+    const now = performance.now();
+    if (now - drag.lastMoveTime < 16) return;
+    drag.lastMoveTime = now;
+
+    const mapped = mapClientToDevice(e.clientX, e.clientY);
+    if (!mapped) return;
+
+    api.mirrorTouchEvent(serial, "move", mapped.devX, mapped.devY).catch(() => {});
+  };
+
+  const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     dragRef.current = null;
@@ -607,6 +672,8 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     const mapped = mapClientToDevice(e.clientX, e.clientY);
     if (!mapped) return;
 
+    api.mirrorTouchEvent(serial, "up", mapped.devX, mapped.devY).catch(() => {});
+
     const distPx = Math.hypot(
       e.clientX - drag.startClientX,
       e.clientY - drag.startClientY
@@ -614,13 +681,8 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
 
     if (distPx < 12) {
       pushRipple({ xPct: mapped.xPct, yPct: mapped.yPct, kind: "tap" });
-      api.sendTouchTap(serial, mapped.devX, mapped.devY).catch((err) => {
-        addToast("error", `Tap failed: ${String(err)}`);
-      });
     } else {
       const startMapped = mapClientToDevice(drag.startClientX, drag.startClientY);
-      const elapsed = Math.round(performance.now() - drag.startTime);
-      const durationMs = Math.min(1200, Math.max(120, elapsed));
       pushRipple({
         xPct: startMapped?.xPct ?? mapped.xPct,
         yPct: startMapped?.yPct ?? mapped.yPct,
@@ -628,18 +690,6 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
         y2Pct: mapped.yPct,
         kind: "swipe",
       });
-      api
-        .sendTouchSwipe(
-          serial,
-          drag.startDevX,
-          drag.startDevY,
-          mapped.devX,
-          mapped.devY,
-          durationMs
-        )
-        .catch((err) => {
-          addToast("error", `Swipe failed: ${String(err)}`);
-        });
     }
   };
 
@@ -667,6 +717,22 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
       .catch(() => {});
   };
 
+  const flushTypeBuffer = useCallback(
+    (targetSerial: string) => {
+      if (typeTimerRef.current !== null) {
+        window.clearTimeout(typeTimerRef.current);
+        typeTimerRef.current = null;
+      }
+      const text = typeBufferRef.current;
+      if (!text) return;
+      typeBufferRef.current = "";
+      api.mirrorTypeText(targetSerial, text).catch((err) => {
+        addToast("error", `Text input failed: ${String(err)}`);
+      });
+    },
+    [addToast]
+  );
+
   const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!serial) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -674,6 +740,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     const mappedCode = SPECIAL_KEY_MAP[e.key];
     if (mappedCode !== undefined) {
       e.preventDefault();
+      flushTypeBuffer(serial);
       api.sendKeyEvent(serial, mappedCode).catch((err) => {
         addToast("error", `Key event failed: ${String(err)}`);
       });
@@ -682,9 +749,14 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
 
     if (e.key.length === 1) {
       e.preventDefault();
-      api.deviceControl(serial, "input_text", e.key).catch((err) => {
-        addToast("error", `Text input failed: ${String(err)}`);
-      });
+      typeBufferRef.current += e.key;
+      if (typeTimerRef.current !== null) {
+        window.clearTimeout(typeTimerRef.current);
+      }
+      const targetSerial = serial;
+      typeTimerRef.current = window.setTimeout(() => {
+        flushTypeBuffer(targetSerial);
+      }, 35);
     }
   };
 
@@ -853,9 +925,10 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
               className={selectCls}
               title="H.264 target bitrate"
             >
-              <option value={2}>2M</option>
               <option value={4}>4M</option>
               <option value={8}>8M</option>
+              <option value={12}>12M</option>
+              <option value={20}>20M</option>
             </select>
           )}
         </div>
@@ -874,7 +947,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
                 streaming ? "bg-emerald-500 animate-pulse" : "bg-zinc-400"
               }`}
             />
-            <span>{streaming ? `${fps} FPS` : "IDLE"}</span>
+            <span ref={fpsBadgeRef}>{streaming ? "0 FPS" : "IDLE"}</span>
             <span className="opacity-40">·</span>
             <span className="uppercase">
               {activeCodec ?? mode}
@@ -945,9 +1018,11 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
           <canvas
             ref={canvasRef}
             onPointerDown={handlePointerDown}
-            onPointerUp={handlePointerUp}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishPointer}
+            onPointerCancel={finishPointer}
             onWheel={handleWheel}
-            className={`max-w-full max-h-[calc(100vh-180px)] w-auto h-auto rounded-xl shadow-2xl border border-zinc-300 dark:border-zinc-800 bg-black cursor-crosshair touch-none transition-opacity ${
+            className={`max-w-full max-h-[calc(100vh-180px)] w-auto h-auto rounded-xl shadow-2xl border border-zinc-300 dark:border-zinc-800 bg-black cursor-pointer active:cursor-grabbing touch-none transition-opacity ${
               hasFrame ? "opacity-100" : "opacity-0 pointer-events-none absolute"
             }`}
             style={{ objectFit: "contain" }}

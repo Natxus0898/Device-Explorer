@@ -163,38 +163,41 @@ pub async fn inspect_upload_conflicts(
         .map(|e| (e.name.clone(), e))
         .collect();
 
-    let mut conflicts = Vec::new();
-    for local_str in local_paths {
-        let local = Path::new(&local_str);
-        let Some(name_os) = local.file_name() else {
-            continue;
-        };
-        let name = name_os.to_string_lossy().into_owned();
-        if let Some(remote_entry) = remote_map.get(&name) {
-            let meta = std::fs::metadata(local).ok();
-            let local_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let local_modified = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+    tokio::task::spawn_blocking(move || {
+        let mut conflicts = Vec::new();
+        for local_str in local_paths {
+            let local = Path::new(&local_str);
+            let Some(name_os) = local.file_name() else {
+                continue;
+            };
+            let name = name_os.to_string_lossy().into_owned();
+            if let Some(remote_entry) = remote_map.get(&name) {
+                let meta = std::fs::metadata(local).ok();
+                let local_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                let local_modified = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
 
-            conflicts.push(ConflictItem {
-                local_path: local_str,
-                remote_path: sync::join_remote_path(&remote_dest_dir, &name),
-                name,
-                is_dir,
-                local_size,
-                local_modified,
-                remote_size: remote_entry.size,
-                remote_modified: remote_entry.modified,
-            });
+                conflicts.push(ConflictItem {
+                    local_path: local_str,
+                    remote_path: sync::join_remote_path(&remote_dest_dir, &name),
+                    name,
+                    is_dir,
+                    local_size,
+                    local_modified,
+                    remote_size: remote_entry.size,
+                    remote_modified: remote_entry.modified,
+                });
+            }
         }
-    }
-
-    Ok(conflicts)
+        conflicts
+    })
+    .await
+    .map_err(|e| format!("Conflict inspection join error: {}", e))
 }
 
 #[tauri::command]
@@ -319,70 +322,91 @@ async fn upload_items_inner(
         action_by_remote.insert(item.remote_path.clone(), item.action);
     }
 
-    let mut remote_dirs: Vec<String> = Vec::new();
-    let mut dir_set: HashSet<String> = HashSet::new();
-    let mut files_to_push: Vec<(PathBuf, String, u64)> = Vec::new();
-    let mut renames_before_push: Vec<(String, String)> = Vec::new();
+    let local_paths_owned = local_paths.to_vec();
+    let remote_dest_owned = remote_dest_dir.to_string();
+    let cancel_for_scan = cancel_token.clone();
 
-    for local_str in local_paths {
+    let (remote_dirs, files_to_push, targets_to_rename) = tokio::task::spawn_blocking(move || {
+        let mut remote_dirs: Vec<String> = Vec::new();
+        let mut dir_set: HashSet<String> = HashSet::new();
+        let mut files_to_push: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut targets_to_rename: Vec<String> = Vec::new();
+
+        for local_str in &local_paths_owned {
+            if cancel_for_scan.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let local_root = Path::new(local_str);
+            if !local_root.exists() {
+                continue;
+            }
+            let root_name = local_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "item".into());
+            let target_root = sync::join_remote_path(&remote_dest_owned, &root_name);
+
+            let action = action_by_local
+                .get(local_str)
+                .or_else(|| action_by_remote.get(&target_root))
+                .copied()
+                .unwrap_or(ConflictAction::Overwrite);
+
+            if action == ConflictAction::Skip {
+                continue;
+            }
+
+            if action == ConflictAction::Rename {
+                targets_to_rename.push(target_root.clone());
+            }
+
+            if local_root.is_dir() {
+                if dir_set.insert(target_root.clone()) {
+                    remote_dirs.push(target_root.clone());
+                }
+                for entry in WalkDir::new(local_root).into_iter().filter_map(|e| e.ok()) {
+                    if cancel_for_scan.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+                    let p = entry.path();
+                    if p == local_root {
+                        continue;
+                    }
+                    let rel = p.strip_prefix(local_root).unwrap_or(p);
+                    let rel_posix = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let remote_p = sync::join_remote_path(&target_root, &rel_posix);
+
+                    if entry.file_type().is_dir() {
+                        if dir_set.insert(remote_p.clone()) {
+                            remote_dirs.push(remote_p);
+                        }
+                    } else if entry.file_type().is_file() {
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        files_to_push.push((p.to_path_buf(), remote_p, size));
+                    }
+                }
+            } else if local_root.is_file() {
+                let size = std::fs::metadata(local_root).map(|m| m.len()).unwrap_or(0);
+                files_to_push.push((local_root.to_path_buf(), target_root, size));
+            }
+        }
+
+        Ok((remote_dirs, files_to_push, targets_to_rename))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("Upload scan join error: {}", e)))??;
+
+    let mut renames_before_push: Vec<(String, String)> = Vec::with_capacity(targets_to_rename.len());
+    for target_root in targets_to_rename {
         if cancel_token.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let local_root = Path::new(local_str);
-        if !local_root.exists() {
-            continue;
-        }
-        let root_name = local_root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".into());
-        let target_root = sync::join_remote_path(remote_dest_dir, &root_name);
-
-        let action = action_by_local
-            .get(local_str)
-            .or_else(|| action_by_remote.get(&target_root))
-            .copied()
-            .unwrap_or(ConflictAction::Overwrite);
-
-        if action == ConflictAction::Skip {
-            continue;
-        }
-
-        if action == ConflictAction::Rename {
-            let renamed = make_unique_remote_rename_target(serial, &target_root, use_root).await;
-            renames_before_push.push((target_root.clone(), renamed));
-        }
-
-        if local_root.is_dir() {
-            if dir_set.insert(target_root.clone()) {
-                remote_dirs.push(target_root.clone());
-            }
-            for entry in WalkDir::new(local_root).into_iter().filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if p == local_root {
-                    continue;
-                }
-                let rel = p.strip_prefix(local_root).unwrap_or(p);
-                let rel_posix = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let remote_p = sync::join_remote_path(&target_root, &rel_posix);
-
-                if entry.file_type().is_dir() {
-                    if dir_set.insert(remote_p.clone()) {
-                        remote_dirs.push(remote_p);
-                    }
-                } else if entry.file_type().is_file() {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    files_to_push.push((p.to_path_buf(), remote_p, size));
-                }
-            }
-        } else if local_root.is_file() {
-            let size = std::fs::metadata(local_root).map(|m| m.len()).unwrap_or(0);
-            files_to_push.push((local_root.to_path_buf(), target_root, size));
-        }
+        let renamed = make_unique_remote_rename_target(serial, &target_root, use_root).await;
+        renames_before_push.push((target_root, renamed));
     }
 
     for (old_p, new_p) in &renames_before_push {
@@ -411,7 +435,7 @@ async fn upload_items_inner(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| remote_file.clone());
-        reporter.emit_running(true);
+        reporter.emit_running(false);
 
         sync::push_file_sync(serial, local_file, remote_file, 0o644, cancel_token, |delta| {
             reporter.bytes_done += delta;
@@ -420,7 +444,7 @@ async fn upload_items_inner(
         .await?;
 
         reporter.items_done += 1;
-        reporter.emit_running(true);
+        reporter.emit_running(false);
     }
 
     Ok(())
@@ -468,10 +492,10 @@ async fn collect_remote_tree(
         .unwrap_or("item")
         .to_string();
 
-    let is_dir = if !use_root {
+    let (is_dir, stat_size) = if !use_root {
         match sync::stat_sync(serial, remote_root).await {
-            Ok(Some((mode, _, _))) => (mode & sync::S_IFMT) == sync::S_IFDIR,
-            _ => false,
+            Ok(Some((mode, size, _))) => ((mode & sync::S_IFMT) == sync::S_IFDIR, Some(size)),
+            _ => (false, None),
         }
     } else {
         let out = shell::run_shell(
@@ -481,16 +505,19 @@ async fn collect_remote_tree(
         )
         .await
         .unwrap_or_default();
-        out.trim() == "1"
+        (out.trim() == "1", None)
     };
 
     if !is_dir {
-        let size = sync::stat_sync(serial, remote_root)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, s, _)| s)
-            .unwrap_or(0);
+        let size = match stat_size {
+            Some(s) => s,
+            None => sync::stat_sync(serial, remote_root)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, s, _)| s)
+                .unwrap_or(0),
+        };
         return Ok((Vec::new(), vec![(remote_root.to_string(), root_name, size)]));
     }
 
@@ -583,7 +610,7 @@ async fn download_items_inner(
         }
         let local_target = local_dest_dir.join(rel_path);
         reporter.current_item = rel_path.clone();
-        reporter.emit_running(true);
+        reporter.emit_running(false);
 
         sync::pull_file_sync(serial, remote_file, &local_target, cancel_token, |delta| {
             reporter.bytes_done += delta;
@@ -592,7 +619,7 @@ async fn download_items_inner(
         .await?;
 
         reporter.items_done += 1;
-        reporter.emit_running(true);
+        reporter.emit_running(false);
     }
 
     Ok(())
@@ -677,7 +704,7 @@ async fn run_cross_device_task(
             }
             let dst_file = sync::join_remote_path(&dest_dir, rel_path);
             reporter.current_item = rel_path.clone();
-            reporter.emit_running(true);
+            reporter.emit_running(false);
 
             sync::stream_file_cross_device(
                 &source_serial,
@@ -694,7 +721,7 @@ async fn run_cross_device_task(
             .await?;
 
             reporter.items_done += 1;
-            reporter.emit_running(true);
+            reporter.emit_running(false);
         }
 
         Ok(())
@@ -1184,12 +1211,61 @@ pub async fn start_mirror(
 }
 
 #[tauri::command]
+pub async fn start_mirror_channel(
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    mode: String,
+    max_size: u32,
+    bit_rate_mbps: u32,
+    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<String, String> {
+    let stream_id = Uuid::new_v4().to_string();
+    let cancel_token = tasks.register_search(&stream_id).await;
+    let tasks_clone = tasks.inner().clone();
+    let sid = stream_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        mirror::run_mirror_stream_channel(
+            serial,
+            mode,
+            max_size,
+            bit_rate_mbps,
+            on_frame,
+            cancel_token,
+        )
+        .await;
+        tasks_clone.finish_search(&sid).await;
+    });
+
+    Ok(stream_id)
+}
+
+#[tauri::command]
 pub async fn stop_mirror(
     tasks: State<'_, TaskManager>,
     stream_id: String,
 ) -> Result<(), String> {
     tasks.cancel_search(&stream_id).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn mirror_touch_event(
+    serial: String,
+    action: String,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    mirror::mirror_touch_event(&serial, &action, x, y)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn mirror_type_text(serial: String, text: String) -> Result<(), String> {
+    mirror::mirror_type_text(&serial, &text)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

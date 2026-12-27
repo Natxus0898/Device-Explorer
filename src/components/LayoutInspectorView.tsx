@@ -47,8 +47,8 @@ interface FlatTreeRow {
   isMatch: boolean;
 }
 
-interface HoverTooltipState {
-  node: LayoutNode;
+interface PendingHoverSample {
+  svgEl: SVGSVGElement;
   clientX: number;
   clientY: number;
 }
@@ -209,7 +209,12 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     serial ? layoutCaptureCache.get(serial)?.root.id ?? null : null
   );
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [hoverTooltip, setHoverTooltip] = useState<HoverTooltipState | null>(null);
+  const [tooltipNode, setTooltipNode] = useState<LayoutNode | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const tooltipPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<PendingHoverSample | null>(null);
+  const lastSvgHoverIdRef = useRef<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
     const cached = serial ? layoutCaptureCache.get(serial) : null;
     const set = new Set<string>();
@@ -371,8 +376,9 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
       layoutCaptureCache.set(serial, res);
       setCapture(res);
       setSelectedId(res.root.id);
+      lastSvgHoverIdRef.current = null;
       setHoveredId(null);
-      setHoverTooltip(null);
+      setTooltipNode(null);
       // Auto-expand top 6 levels so the full component hierarchy is immediately visible
       const initialExpanded = new Set<string>();
       const walk = (n: LayoutNode) => {
@@ -585,22 +591,59 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     [capture]
   );
 
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+      }
+    };
+  }, []);
+
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    const pt = mapSvgCoords(e);
-    if (!pt) return;
-    const hits = findNodesAtPoint(pt.x, pt.y);
-    const top = hits[0] ?? null;
-    setHoveredId(top?.id ?? null);
-    if (top) {
-      setHoverTooltip({ node: top, clientX: e.clientX, clientY: e.clientY });
-    } else {
-      setHoverTooltip(null);
+    if (!capture) return;
+    const tx = Math.min(e.clientX + 14, window.innerWidth - 270);
+    const ty = Math.max(8, e.clientY - 54);
+    tooltipPosRef.current = { x: tx, y: ty };
+    if (tooltipRef.current) {
+      tooltipRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+    }
+
+    pendingHoverRef.current = {
+      svgEl: e.currentTarget,
+      clientX: e.clientX,
+      clientY: e.clientY,
+    };
+
+    if (hoverRafRef.current === null) {
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = null;
+        const sample = pendingHoverRef.current;
+        if (!sample || !capture) return;
+        const rect = sample.svgEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const x = ((sample.clientX - rect.left) / rect.width) * capture.screenWidth;
+        const y = ((sample.clientY - rect.top) / rect.height) * capture.screenHeight;
+        const hits = findNodesAtPoint(x, y);
+        const top = hits[0] ?? null;
+        const nextId = top?.id ?? null;
+        if (nextId !== lastSvgHoverIdRef.current) {
+          lastSvgHoverIdRef.current = nextId;
+          setHoveredId((cur) => (cur === nextId ? cur : nextId));
+          setTooltipNode(top);
+        }
+      });
     }
   };
 
   const handleSvgMouseLeave = () => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingHoverRef.current = null;
+    lastSvgHoverIdRef.current = null;
     setHoveredId(null);
-    setHoverTooltip(null);
+    setTooltipNode(null);
   };
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -2060,25 +2103,25 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
       })()}
 
       {/* Floating Hover Tooltip */}
-      {hoverTooltip && (
+      {tooltipNode && (
         <div
-          className="fixed z-50 pointer-events-none px-2.5 py-1.5 rounded-lg bg-zinc-900/95 text-white border border-zinc-700 shadow-xl text-[11px] font-mono space-y-0.5 max-w-[260px]"
+          ref={tooltipRef}
+          className="fixed top-0 left-0 z-50 pointer-events-none will-change-transform px-2.5 py-1.5 rounded-lg bg-zinc-900/95 text-white border border-zinc-700 shadow-xl text-[11px] font-mono space-y-0.5 max-w-[260px]"
           style={{
-            left: Math.min(hoverTooltip.clientX + 14, window.innerWidth - 270),
-            top: Math.max(8, hoverTooltip.clientY - 54),
+            transform: `translate3d(${tooltipPosRef.current.x}px, ${tooltipPosRef.current.y}px, 0)`,
           }}
         >
           <div className="font-semibold text-cyan-300 truncate">
-            {hoverTooltip.node.shortClass}
+            {tooltipNode.shortClass}
           </div>
-          {hoverTooltip.node.resourceId && (
+          {tooltipNode.resourceId && (
             <div className="text-[10px] text-purple-300 truncate">
-              {shortResourceId(hoverTooltip.node.resourceId)}
+              {shortResourceId(tooltipNode.resourceId)}
             </div>
           )}
           <div className="text-[10px] text-zinc-400">
-            {hoverTooltip.node.bounds.width}×{hoverTooltip.node.bounds.height} @{" "}
-            {hoverTooltip.node.bounds.left},{hoverTooltip.node.bounds.top}
+            {tooltipNode.bounds.width}×{tooltipNode.bounds.height} @{" "}
+            {tooltipNode.bounds.left},{tooltipNode.bounds.top}
           </div>
         </div>
       )}

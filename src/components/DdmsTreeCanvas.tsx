@@ -598,12 +598,42 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
   const miniRectW = viewWorldW * minimapMetrics.s;
   const miniRectH = viewWorldH * minimapMetrics.s;
 
-  // Split edges so highlighted ancestor path renders above normal edges
+  // AABB viewport culling (240px screen margin) for 60 FPS pan/zoom on 500+ node trees
+  const cullMargin = 240 / Math.max(transform.scale, MIN_SCALE);
+  const cullLeft = viewWorldLeft - cullMargin;
+  const cullTop = viewWorldTop - cullMargin;
+  const cullRight = viewWorldLeft + viewWorldW + cullMargin;
+  const cullBottom = viewWorldTop + viewWorldH + cullMargin;
+
+  const visibleNodes = useMemo(() => {
+    const out: PositionedNode[] = [];
+    for (let i = 0; i < layout.nodes.length; i++) {
+      const item = layout.nodes[i];
+      if (
+        item.x + CARD_W >= cullLeft &&
+        item.x <= cullRight &&
+        item.y + CARD_H >= cullTop &&
+        item.y <= cullBottom
+      ) {
+        out.push(item);
+      }
+    }
+    return out;
+  }, [layout.nodes, cullLeft, cullTop, cullRight, cullBottom]);
+
+  // Split visible edges so highlighted ancestor path renders above normal edges
   const { normalEdges, activeEdges } = useMemo(() => {
     const normal: TreeEdge[] = [];
     const active: TreeEdge[] = [];
     for (let i = 0; i < layout.edges.length; i++) {
       const edge = layout.edges[i];
+      const eMinX = edge.x1 < edge.x2 ? edge.x1 : edge.x2;
+      const eMaxX = edge.x1 > edge.x2 ? edge.x1 : edge.x2;
+      const eMinY = edge.y1 < edge.y2 ? edge.y1 : edge.y2;
+      const eMaxY = edge.y1 > edge.y2 ? edge.y1 : edge.y2;
+      if (eMaxX < cullLeft || eMinX > cullRight || eMaxY < cullTop || eMinY > cullBottom) {
+        continue;
+      }
       if (selectedAncestorSet.has(edge.childId)) {
         active.push(edge);
       } else {
@@ -611,7 +641,7 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
       }
     }
     return { normalEdges: normal, activeEdges: active };
-  }, [layout.edges, selectedAncestorSet]);
+  }, [layout.edges, selectedAncestorSet, cullLeft, cullTop, cullRight, cullBottom]);
 
   const svgWidth = Math.max(layout.bounds.maxX + 100, 1200);
   const svgHeight = Math.max(layout.bounds.maxY + 100, 800);
@@ -766,8 +796,8 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
           </g>
         </svg>
 
-        {/* Positioned DDMS View Cards */}
-        {layout.nodes.map((item) => {
+        {/* Positioned DDMS View Cards (Viewport Culled) */}
+        {visibleNodes.map((item) => {
           const { node, x, y, hasChildren, isExpanded, isMatch } = item;
           const isSelected = node.id === selectedId;
           const isHovered = node.id === hoveredId;

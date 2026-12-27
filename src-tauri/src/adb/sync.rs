@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
@@ -93,7 +93,7 @@ async fn send_sync_req(stream: &mut TcpStream, id: &[u8; 4], arg: &str) -> AppRe
     Ok(())
 }
 
-async fn read_sync_fail(stream: &mut TcpStream) -> AppError {
+async fn read_sync_fail<R: AsyncRead + Unpin>(stream: &mut R) -> AppError {
     let mut len_buf = [0u8; 4];
     if stream.read_exact(&mut len_buf).await.is_err() {
         return AppError::Sync("ADB sync FAIL".into());
@@ -136,8 +136,9 @@ pub async fn stat_sync(serial: &str, path: &str) -> AppResult<Option<(u32, u64, 
 
 /// Binary `sync:LIST` — reads all `DENT` entries in a directory without spawning any shell.
 pub async fn list_directory_sync(serial: &str, path: &str) -> AppResult<Vec<FileEntry>> {
-    let mut stream = open_sync_stream(serial).await?;
-    send_sync_req(&mut stream, b"LIST", path).await?;
+    let mut raw_stream = open_sync_stream(serial).await?;
+    send_sync_req(&mut raw_stream, b"LIST", path).await?;
+    let mut stream = BufReader::with_capacity(128 * 1024, raw_stream);
 
     let mut entries = Vec::with_capacity(64);
     let mut id = [0u8; 4];
@@ -215,10 +216,12 @@ where
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let mut stream = open_sync_stream(serial).await?;
-    send_sync_req(&mut stream, b"RECV", remote_path).await?;
+    let mut raw_stream = open_sync_stream(serial).await?;
+    send_sync_req(&mut raw_stream, b"RECV", remote_path).await?;
+    let mut stream = BufReader::with_capacity(128 * 1024, raw_stream);
 
-    let mut file = tokio::fs::File::create(local_path).await?;
+    let raw_file = tokio::fs::File::create(local_path).await?;
+    let mut file = BufWriter::with_capacity(256 * 1024, raw_file);
     let mut id = [0u8; 4];
     let mut len_buf = [0u8; 4];
     let mut chunk_buf = vec![0u8; SYNC_DATA_MAX];
@@ -277,8 +280,9 @@ pub async fn pull_bytes_sync(
     remote_path: &str,
     max_bytes: usize,
 ) -> AppResult<(Vec<u8>, bool)> {
-    let mut stream = open_sync_stream(serial).await?;
-    send_sync_req(&mut stream, b"RECV", remote_path).await?;
+    let mut raw_stream = open_sync_stream(serial).await?;
+    send_sync_req(&mut raw_stream, b"RECV", remote_path).await?;
+    let mut stream = BufReader::with_capacity(128 * 1024, raw_stream);
 
     let mut out = Vec::with_capacity(max_bytes.min(65_536));
     let mut id = [0u8; 4];
@@ -357,9 +361,8 @@ where
     let send_spec = format!("{},{}", remote_path, send_mode);
     send_sync_req(&mut stream, b"SEND", &send_spec).await?;
 
-    let mut buf = vec![0u8; SYNC_DATA_MAX];
-    let mut hdr = [0u8; 8];
-    hdr[0..4].copy_from_slice(b"DATA");
+    let mut buf = vec![0u8; 8 + SYNC_DATA_MAX];
+    buf[0..4].copy_from_slice(b"DATA");
     let mut total: u64 = 0;
 
     let res: AppResult<u64> = async {
@@ -367,13 +370,12 @@ where
             if cancel_token.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            let n = file.read(&mut buf).await?;
+            let n = file.read(&mut buf[8..]).await?;
             if n == 0 {
                 break;
             }
-            hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-            stream.write_all(&hdr).await?;
-            stream.write_all(&buf[..n]).await?;
+            buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+            stream.write_all(&buf[..8 + n]).await?;
             total += n as u64;
             progress_cb(n as u64);
         }
@@ -422,8 +424,9 @@ pub async fn stream_file_cross_device<F>(
 where
     F: FnMut(u64),
 {
-    let mut src_stream = open_sync_stream(src_serial).await?;
-    send_sync_req(&mut src_stream, b"RECV", src_path).await?;
+    let mut raw_src_stream = open_sync_stream(src_serial).await?;
+    send_sync_req(&mut raw_src_stream, b"RECV", src_path).await?;
+    let mut src_stream = BufReader::with_capacity(128 * 1024, raw_src_stream);
 
     let mut dst_stream = open_sync_stream(dst_serial).await?;
     let send_spec = format!("{},{}", dst_path, mode);
@@ -431,9 +434,8 @@ where
 
     let mut id = [0u8; 4];
     let mut len_buf = [0u8; 4];
-    let mut chunk_buf = vec![0u8; SYNC_DATA_MAX];
-    let mut dst_hdr = [0u8; 8];
-    dst_hdr[0..4].copy_from_slice(b"DATA");
+    let mut packet_buf = vec![0u8; 8 + SYNC_DATA_MAX];
+    packet_buf[0..4].copy_from_slice(b"DATA");
     let mut total: u64 = 0;
 
     let res: AppResult<u64> = async {
@@ -446,19 +448,13 @@ where
                 b"DATA" => {
                     src_stream.read_exact(&mut len_buf).await?;
                     let len = u32::from_le_bytes(len_buf) as usize;
-                    if len > chunk_buf.len() {
-                        chunk_buf.resize(len, 0);
-                    }
-                    src_stream.read_exact(&mut chunk_buf[..len]).await?;
-
-                    // Forward in <= 64KB chunks
-                    let mut offset = 0;
-                    while offset < len {
-                        let n = (len - offset).min(SYNC_DATA_MAX);
-                        dst_hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-                        dst_stream.write_all(&dst_hdr).await?;
-                        dst_stream.write_all(&chunk_buf[offset..offset + n]).await?;
-                        offset += n;
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let n = remaining.min(SYNC_DATA_MAX);
+                        src_stream.read_exact(&mut packet_buf[8..8 + n]).await?;
+                        packet_buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+                        dst_stream.write_all(&packet_buf[..8 + n]).await?;
+                        remaining -= n;
                     }
 
                     total += len as u64;
@@ -520,12 +516,13 @@ pub async fn push_bytes_sync(serial: &str, data: &[u8], remote_path: &str, mode:
     let send_spec = format!("{},{}", remote_path, send_mode);
     send_sync_req(&mut stream, b"SEND", &send_spec).await?;
 
-    let mut hdr = [0u8; 8];
-    hdr[0..4].copy_from_slice(b"DATA");
+    let mut buf = vec![0u8; 8 + SYNC_DATA_MAX];
+    buf[0..4].copy_from_slice(b"DATA");
     for chunk in data.chunks(SYNC_DATA_MAX) {
-        hdr[4..8].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-        stream.write_all(&hdr).await?;
-        stream.write_all(chunk).await?;
+        let n = chunk.len();
+        buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        buf[8..8 + n].copy_from_slice(chunk);
+        stream.write_all(&buf[..8 + n]).await?;
     }
 
     let mut done = [0u8; 8];

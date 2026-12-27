@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveAppWindow,
@@ -289,16 +289,46 @@ export const api = {
     serial: string,
     mode: "h264" | "png",
     maxSize: number,
-    bitRateMbps: number
-  ) =>
-    invoke<string>("start_mirror", {
+    bitRateMbps: number,
+    onFrame?: (buf: ArrayBuffer) => void
+  ) => {
+    if (onFrame) {
+      const channel = new Channel<ArrayBuffer>();
+      channel.onmessage = (raw) => {
+        if (raw instanceof ArrayBuffer) {
+          onFrame(raw);
+        } else if (ArrayBuffer.isView(raw)) {
+          const v = raw as Uint8Array;
+          onFrame(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) as ArrayBuffer);
+        }
+      };
+      return invoke<string>("start_mirror_channel", {
+        serial,
+        mode,
+        maxSize,
+        bitRateMbps,
+        onFrame: channel,
+      });
+    }
+    return invoke<string>("start_mirror", {
       serial,
       mode,
       maxSize,
       bitRateMbps,
-    }),
+    });
+  },
 
   stopMirror: (streamId: string) => invoke<void>("stop_mirror", { streamId }),
+
+  mirrorTouchEvent: (
+    serial: string,
+    action: "down" | "move" | "up" | "tap",
+    x: number,
+    y: number
+  ) => invoke<void>("mirror_touch_event", { serial, action, x, y }),
+
+  mirrorTypeText: (serial: string, text: string) =>
+    invoke<void>("mirror_type_text", { serial, text }),
 
   sendTouchTap: (serial: string, x: number, y: number) =>
     invoke<void>("send_touch_tap", { serial, x, y }),
