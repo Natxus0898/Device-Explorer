@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
+  AlertCircle,
   ArrowLeft,
   Camera,
   ExternalLink,
@@ -11,16 +12,21 @@ import {
   MonitorSmartphone,
   Play,
   Power,
-  Smartphone,
+  RotateCw,
+  SlidersHorizontal,
   Square,
   Sun,
   Volume1,
   Volume2,
-  Wifi,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useExplorerStore } from "../store/useExplorerStore";
 import type { DisplayInfo } from "../types";
+import {
+  DockEmptyState,
+  PopoverButton,
+  useDockSerial,
+} from "./ui/DockPrimitives";
 
 export interface MirrorViewProps {
   serial?: string;
@@ -114,45 +120,9 @@ function containsIdrOrSps(data: Uint8Array): boolean {
 
 export const MirrorView: React.FC<MirrorViewProps> = ({
   serial: propSerial,
-  deviceModel: propModel,
 }) => {
-  const devices = useExplorerStore((s) => s.devices);
-  const panels = useExplorerStore((s) => s.panels);
-  const activePanelId = useExplorerStore((s) => s.activePanelId);
+  const serial = useDockSerial(propSerial);
   const addToast = useExplorerStore((s) => s.addToast);
-
-  const onlineDevices = useMemo(
-    () => devices.filter((d) => d.state === "device"),
-    [devices]
-  );
-
-  const activePanel = useMemo(
-    () => panels.find((p) => p.id === activePanelId) ?? panels[0],
-    [panels, activePanelId]
-  );
-
-  const fallbackSerial = activePanel?.serial || onlineDevices[0]?.serial || "";
-  const [selectedSerial, setSelectedSerial] = useState<string>(
-    propSerial ?? fallbackSerial
-  );
-
-  useEffect(() => {
-    if (propSerial !== undefined) {
-      setSelectedSerial(propSerial);
-    } else if (
-      fallbackSerial &&
-      (!selectedSerial || !onlineDevices.some((d) => d.serial === selectedSerial))
-    ) {
-      setSelectedSerial(fallbackSerial);
-    }
-  }, [propSerial, fallbackSerial, onlineDevices, selectedSerial]);
-
-  const serial = propSerial ?? selectedSerial;
-  const resolvedDevice = useMemo(
-    () => devices.find((d) => d.serial === serial),
-    [devices, serial]
-  );
-  const displayModel = propModel || resolvedDevice?.model || serial || "No Device";
 
   const webCodecsSupported = useMemo(() => hasWebCodecsSupport(), []);
   const [mode, setMode] = useState<StreamMode>(() =>
@@ -822,22 +792,22 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   };
 
   const selectCls =
-    "h-7 px-2 rounded-md text-[11px] font-medium bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer";
+    "w-full h-7 px-2 rounded-md text-xs font-medium bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer disabled:opacity-50";
 
   const navBtnCls =
-    "h-8 px-2.5 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-zinc-800/80 active:scale-95 transition-all cursor-pointer disabled:opacity-40";
+    "h-7 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-zinc-800 active:scale-95 transition-all cursor-pointer disabled:opacity-40";
 
   return (
     <div className="h-full w-full flex flex-col bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 overflow-hidden select-none">
-      {/* Top Symmetric Control Bar */}
-      <div className="shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Start/Stop + Device */}
+      {/* Single Non-Wrapping h-10 Control Bar */}
+      <div className="h-10 shrink-0 px-3 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex items-center justify-between gap-2">
+        {/* Left: Start/Stop + Compact FPS/Codec Pill */}
         <div className="flex items-center gap-2 min-w-0">
           {streaming || starting ? (
             <button
               type="button"
               onClick={() => void stopStream()}
-              className="h-7 px-3 rounded-md text-xs font-medium bg-rose-500 hover:bg-rose-600 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+              className="h-7 px-2.5 rounded-md text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer shrink-0"
             >
               {starting ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -851,92 +821,15 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
               type="button"
               disabled={!serial}
               onClick={() => void startStream()}
-              className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-500 hover:bg-indigo-600 disabled:opacity-40 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+              className="h-7 px-2.5 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer shrink-0"
             >
               <Play className="w-3 h-3 fill-current" />
-              <span>Start Mirror</span>
+              <span>Start</span>
             </button>
           )}
 
-          {propSerial === undefined && onlineDevices.length > 1 ? (
-            <select
-              value={serial}
-              onChange={(e) => setSelectedSerial(e.target.value)}
-              className={`${selectCls} max-w-[150px]`}
-              title="Target device"
-            >
-              {onlineDevices.map((d) => (
-                <option key={d.serial} value={d.serial}>
-                  {d.model || d.serial}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <div
-              className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[11px] text-zinc-600 dark:text-zinc-300 truncate max-w-[170px]"
-              title={`${displayModel} (${serial})`}
-            >
-              {resolvedDevice?.isWifi ? (
-                <Wifi className="w-3 h-3 text-indigo-500 shrink-0" />
-              ) : (
-                <Smartphone className="w-3 h-3 text-indigo-500 shrink-0" />
-              )}
-              <span className="truncate font-medium">{displayModel}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Center: Codec, Resolution, Bitrate */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <select
-            value={mode}
-            disabled={streaming || starting}
-            onChange={(e) => setMode(e.target.value as StreamMode)}
-            className={selectCls}
-            title="Streaming codec"
-          >
-            <option value="h264" disabled={!webCodecsSupported}>
-              H.264 Low-Lag
-            </option>
-            <option value="png">PNG Compat</option>
-          </select>
-
-          <select
-            value={maxSize}
-            disabled={streaming || starting}
-            onChange={(e) =>
-              setMaxSize(Number(e.target.value) as ResolutionOption)
-            }
-            className={selectCls}
-            title="Max stream resolution"
-          >
-            <option value={720}>720p</option>
-            <option value={1080}>1080p</option>
-            <option value={0}>Native</option>
-          </select>
-
-          {mode === "h264" && (
-            <select
-              value={bitrate}
-              disabled={streaming || starting}
-              onChange={(e) =>
-                setBitrate(Number(e.target.value) as BitrateOption)
-              }
-              className={selectCls}
-              title="H.264 target bitrate"
-            >
-              <option value={4}>4M</option>
-              <option value={8}>8M</option>
-              <option value={12}>12M</option>
-              <option value={20}>20M</option>
-            </select>
-          )}
-        </div>
-
-        {/* Right: FPS/Codec Badge, Capture PNG, scrcpy */}
-        <div className="flex items-center gap-1.5">
           <div
-            className={`h-7 px-2 rounded-md text-[11px] font-mono flex items-center gap-1.5 border ${
+            className={`h-7 px-2 rounded-md text-[11px] font-mono flex items-center gap-1.5 border shrink-0 ${
               streaming
                 ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
                 : "bg-zinc-100 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-500"
@@ -949,36 +842,117 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
             />
             <span ref={fpsBadgeRef}>{streaming ? "0 FPS" : "IDLE"}</span>
             <span className="opacity-40">·</span>
-            <span className="uppercase">
-              {activeCodec ?? mode}
-            </span>
+            <span className="uppercase">{activeCodec ?? mode}</span>
           </div>
+        </div>
 
+        {/* Right: Capture PNG + Stream Settings Popover */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             disabled={!serial || capturingPng}
             onClick={() => void handleCapturePng()}
-            className="h-7 px-2 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-            title="Save current frame as PNG"
+            className="h-7 w-7 rounded-md bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40"
+            title="Capture PNG screenshot"
           >
             {capturingPng ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <Camera className="w-3.5 h-3.5" />
             )}
-            <span className="hidden sm:inline">Capture PNG</span>
           </button>
 
-          <button
-            type="button"
-            disabled={!serial}
-            onClick={() => void handleLaunchScrcpy()}
-            className="h-7 px-2 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-            title="Launch external scrcpy window"
+          <PopoverButton
+            align="right"
+            widthClass="w-64"
+            title="Stream settings & external scrcpy"
+            buttonClassName="h-7 w-7 rounded-md bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+            trigger={() => <SlidersHorizontal className="w-3.5 h-3.5" />}
           >
-            <ExternalLink className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">scrcpy</span>
-          </button>
+            {(close) => (
+              <div className="p-3 space-y-2.5">
+                <div className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-100">
+                  Stream Settings
+                </div>
+                <div>
+                  <label className="block text-[11px] text-zinc-500 mb-1">
+                    Codec
+                  </label>
+                  <select
+                    value={mode}
+                    disabled={streaming || starting}
+                    onChange={(e) => setMode(e.target.value as StreamMode)}
+                    className={selectCls}
+                  >
+                    <option value="h264" disabled={!webCodecsSupported}>
+                      H.264 Low-Lag
+                    </option>
+                    <option value="png">PNG Compatibility</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">
+                      Resolution
+                    </label>
+                    <select
+                      value={maxSize}
+                      disabled={streaming || starting}
+                      onChange={(e) =>
+                        setMaxSize(Number(e.target.value) as ResolutionOption)
+                      }
+                      className={selectCls}
+                    >
+                      <option value={720}>720p</option>
+                      <option value={1080}>1080p</option>
+                      <option value={0}>Native</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">
+                      Bitrate
+                    </label>
+                    <select
+                      value={bitrate}
+                      disabled={streaming || starting || mode !== "h264"}
+                      onChange={(e) =>
+                        setBitrate(Number(e.target.value) as BitrateOption)
+                      }
+                      className={selectCls}
+                    >
+                      <option value={4}>4 Mbps</option>
+                      <option value={8}>8 Mbps</option>
+                      <option value={12}>12 Mbps</option>
+                      <option value={20}>20 Mbps</option>
+                    </select>
+                  </div>
+                </div>
+
+                {(streaming || starting) && (
+                  <p className="text-[10px] text-zinc-400">
+                    Stop the stream to change codec, resolution, or bitrate.
+                  </p>
+                )}
+
+                <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    disabled={!serial}
+                    onClick={() => {
+                      close();
+                      void handleLaunchScrcpy();
+                    }}
+                    className="w-full h-7 px-2.5 rounded-md text-xs font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Launch external scrcpy</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </PopoverButton>
         </div>
       </div>
 
@@ -1014,7 +988,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
         )}
 
         {/* Canvas Frame Container */}
-        <div className="relative max-w-full max-h-full flex items-center justify-center">
+        <div className="relative w-full h-full flex items-center justify-center">
           <canvas
             ref={canvasRef}
             onPointerDown={handlePointerDown}
@@ -1022,7 +996,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
             onPointerUp={finishPointer}
             onPointerCancel={finishPointer}
             onWheel={handleWheel}
-            className={`max-w-full max-h-[calc(100vh-180px)] w-auto h-auto rounded-xl shadow-2xl border border-zinc-300 dark:border-zinc-800 bg-black cursor-pointer active:cursor-grabbing touch-none transition-opacity ${
+            className={`max-w-full max-h-full w-auto h-auto rounded-xl shadow-2xl border border-zinc-300 dark:border-zinc-800 bg-black cursor-pointer active:cursor-grabbing touch-none transition-opacity ${
               hasFrame ? "opacity-100" : "opacity-0 pointer-events-none absolute"
             }`}
             style={{ objectFit: "contain" }}
@@ -1051,119 +1025,139 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
           )}
         </div>
 
-        {/* Idle / Starting / Error Placeholder */}
+        {/* Idle / Starting / Error Placeholder (no duplicate Start Mirror CTA) */}
         {!hasFrame && (
-          <div className="flex flex-col items-center justify-center text-center max-w-xs gap-3 px-6 py-8 rounded-2xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-sm">
-            <div className="w-12 h-12 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-500">
-              {starting || streaming ? (
-                <Loader2 className="w-6 h-6 animate-spin" />
-              ) : (
-                <MonitorSmartphone className="w-6 h-6" />
-              )}
-            </div>
-            <div className="space-y-1">
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {starting || streaming
-                  ? "Waiting for first keyframe…"
-                  : "Live Device Mirror"}
-              </h3>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                {streamError
-                  ? streamError
-                  : serial
-                  ? "Click Start Mirror to stream the screen with hardware H.264 decoding, touch, scroll, and keyboard forwarding."
-                  : "Connect an Android device via USB or Wireless ADB to begin mirroring."}
-              </p>
-            </div>
-            {!streaming && !starting && serial && (
-              <button
-                type="button"
-                onClick={() => void startStream()}
-                className="mt-1 h-8 px-4 rounded-lg text-xs font-medium bg-indigo-500 hover:bg-indigo-600 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Start Mirror</span>
-              </button>
+          <div className="absolute inset-0 flex items-center justify-center p-4">
+            {streamError ? (
+              <div className="w-full max-w-xs rounded-xl bg-rose-500/10 border border-rose-500/25 p-4 text-center space-y-2.5">
+                <div className="w-9 h-9 mx-auto rounded-lg bg-rose-500/15 flex items-center justify-center text-rose-500">
+                  <AlertCircle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <div className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    Stream Error
+                  </div>
+                  <p className="text-[11px] text-rose-600/90 dark:text-rose-300/90 leading-relaxed break-words">
+                    {streamError}
+                  </p>
+                </div>
+                {serial && (
+                  <button
+                    type="button"
+                    onClick={() => void startStream()}
+                    className="h-7 px-3 rounded-md text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <RotateCw className="w-3 h-3" />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <DockEmptyState
+                icon={
+                  starting || streaming ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : (
+                    <MonitorSmartphone className="w-5 h-5" />
+                  )
+                }
+                title={
+                  starting || streaming
+                    ? "Waiting for first keyframe…"
+                    : serial
+                    ? "Ready to Mirror"
+                    : "No Device Connected"
+                }
+                description={
+                  starting || streaming
+                    ? "Initializing hardware video stream from device."
+                    : serial
+                    ? "Click Start in the toolbar to stream with low-lag H.264 decoding, touch, scroll, and keyboard forwarding."
+                    : "Connect an Android device via USB or Wireless ADB to begin mirroring."
+                }
+              />
             )}
           </div>
         )}
       </div>
 
-      {/* Bottom Compact Android Navigation Bar */}
-      <div className="shrink-0 h-11 px-3 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex items-center justify-center gap-1 sm:gap-2 overflow-x-auto">
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(4, "Back")}
-          className={navBtnCls}
-          title="Android Back (KeyCode 4)"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          <span>Back</span>
-        </button>
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(3, "Home")}
-          className={navBtnCls}
-          title="Android Home (KeyCode 3)"
-        >
-          <Home className="w-3.5 h-3.5" />
-          <span>Home</span>
-        </button>
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(187, "Recents")}
-          className={navBtnCls}
-          title="Android Recents (KeyCode 187)"
-        >
-          <Layers className="w-3.5 h-3.5" />
-          <span>Recents</span>
-        </button>
+      {/* Bottom Android Navigation Bar — Two Icon-First Pill Clusters */}
+      <div className="shrink-0 h-11 px-3 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex items-center justify-center gap-2">
+        <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-zinc-100/90 dark:bg-[#18181b] border border-zinc-200/80 dark:border-zinc-800">
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(4, "Back")}
+            className={navBtnCls}
+            title="Android Back (KeyCode 4)"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Back</span>
+          </button>
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(3, "Home")}
+            className={navBtnCls}
+            title="Android Home (KeyCode 3)"
+          >
+            <Home className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Home</span>
+          </button>
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(187, "Recents")}
+            className={navBtnCls}
+            title="Android Recents (KeyCode 187)"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Recents</span>
+          </button>
+        </div>
 
-        <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 mx-1 shrink-0" />
-
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(224, "Wake")}
-          className={navBtnCls}
-          title="Wake Screen (KeyCode 224)"
-        >
-          <Sun className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Wake</span>
-        </button>
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(26, "Power")}
-          className={navBtnCls}
-          title="Power Button (KeyCode 26)"
-        >
-          <Power className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Power</span>
-        </button>
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(25, "Volume Down")}
-          className={navBtnCls}
-          title="Volume Down (KeyCode 25)"
-        >
-          <Volume1 className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Vol -</span>
-        </button>
-        <button
-          type="button"
-          disabled={!serial}
-          onClick={() => sendNavKey(24, "Volume Up")}
-          className={navBtnCls}
-          title="Volume Up (KeyCode 24)"
-        >
-          <Volume2 className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Vol +</span>
-        </button>
+        <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-zinc-100/90 dark:bg-[#18181b] border border-zinc-200/80 dark:border-zinc-800">
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(25, "Volume Down")}
+            className={navBtnCls}
+            title="Volume Down (KeyCode 25)"
+          >
+            <Volume1 className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Vol-</span>
+          </button>
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(24, "Volume Up")}
+            className={navBtnCls}
+            title="Volume Up (KeyCode 24)"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Vol+</span>
+          </button>
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(224, "Wake")}
+            className={navBtnCls}
+            title="Wake Screen (KeyCode 224)"
+          >
+            <Sun className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Wake</span>
+          </button>
+          <button
+            type="button"
+            disabled={!serial}
+            onClick={() => sendNavKey(26, "Power")}
+            className={navBtnCls}
+            title="Power Button (KeyCode 26)"
+          >
+            <Power className="w-3.5 h-3.5" />
+            <span className="hidden @[460px]/dock:inline">Power</span>
+          </button>
+        </div>
       </div>
     </div>
   );

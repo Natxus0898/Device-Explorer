@@ -31,19 +31,34 @@ const ModalBackdrop: React.FC<{
   onClose: () => void;
   widthClass?: string;
   children: React.ReactNode;
-}> = ({ onClose, widthClass = "max-w-md", children }) => (
-  <div
-    onMouseDown={onClose}
-    className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4 animate-fade-in"
-  >
+}> = ({ onClose, widthClass = "max-w-md", children }) => {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  return (
     <div
-      onMouseDown={(e) => e.stopPropagation()}
-      className={`w-full ${widthClass} rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
+      onMouseDown={onClose}
+      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
     >
-      {children}
+      <div
+        role="dialog"
+        aria-modal="true"
+        onMouseDown={(e) => e.stopPropagation()}
+        className={`w-full ${widthClass} rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden animate-fade-in`}
+      >
+        {children}
+      </div>
     </div>
-  </div>
-);
+  );
+};
 
 export const Modals: React.FC = () => {
   return (
@@ -95,6 +110,7 @@ const DeviceChooserModal: React.FC = () => {
             type="button"
             onClick={() => setOpen(false)}
             className="p-1.5 rounded-md text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
@@ -150,7 +166,7 @@ const DeviceChooserModal: React.FC = () => {
                     addPanel(d.serial);
                     setOpen(false);
                   }}
-                  className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white cursor-pointer shrink-0"
+                  className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white cursor-pointer shrink-0"
                 >
                   Open Panel
                 </button>
@@ -231,6 +247,7 @@ const ConflictModal: React.FC = () => {
           type="button"
           onClick={close}
           className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+          aria-label="Close"
         >
           <X className="w-4 h-4" />
         </button>
@@ -289,28 +306,28 @@ const ConflictModal: React.FC = () => {
         <button
           type="button"
           onClick={close}
-          className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
         >
           Cancel
         </button>
         <button
           type="button"
           onClick={() => choose("skip")}
-          className="h-7 px-3 rounded-md text-xs font-medium bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs font-medium bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
         >
           Skip
         </button>
         <button
           type="button"
           onClick={() => choose("rename")}
-          className="h-7 px-3 rounded-md text-xs font-medium bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs font-medium bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
         >
           Keep Both (Rename)
         </button>
         <button
           type="button"
           onClick={() => choose("overwrite")}
-          className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
         >
           Overwrite
         </button>
@@ -376,6 +393,7 @@ const BookmarkModal: React.FC = () => {
             type="button"
             onClick={close}
             className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
@@ -448,13 +466,13 @@ const BookmarkModal: React.FC = () => {
           <button
             type="button"
             onClick={close}
-            className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="submit"
-            className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
           >
             Save
           </button>
@@ -527,6 +545,7 @@ const BatchRenameModal: React.FC = () => {
             type="button"
             onClick={close}
             className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
@@ -565,14 +584,14 @@ const BatchRenameModal: React.FC = () => {
           <button
             type="button"
             onClick={close}
-            className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={busy || !baseName.trim()}
-            className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white cursor-pointer"
           >
             {busy ? "Renaming..." : "Rename All"}
           </button>
@@ -589,16 +608,21 @@ const SelectDirectoryModal: React.FC = () => {
   const moveOrCopyWithinDevice = useExplorerStore((s) => s.moveOrCopyWithinDevice);
 
   const [cwd, setCwd] = useState("/storage/emulated/0");
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [dirs, setDirs] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (modal) setCwd(modal.initialPath);
+    if (modal) {
+      setCwd(modal.initialPath);
+      setSelectedPath(null);
+    }
   }, [modal]);
 
   useEffect(() => {
     if (!modal || !modal.open) return;
     let cancelled = false;
+    setSelectedPath(null);
     setLoading(true);
     api
       .listDirectory(modal.serial, cwd, modal.useRoot)
@@ -618,6 +642,8 @@ const SelectDirectoryModal: React.FC = () => {
 
   if (!modal || !modal.open) return null;
 
+  const targetDir = selectedPath || cwd;
+
   return (
     <ModalBackdrop onClose={close} widthClass="max-w-lg">
       <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
@@ -628,6 +654,7 @@ const SelectDirectoryModal: React.FC = () => {
           type="button"
           onClick={close}
           className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+          aria-label="Close"
         >
           <X className="w-4 h-4" />
         </button>
@@ -639,7 +666,8 @@ const SelectDirectoryModal: React.FC = () => {
             type="button"
             disabled={cwd === "/"}
             onClick={() => setCwd(parentPosix(cwd))}
-            className="h-7 px-2 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-35 cursor-pointer"
+            className="h-8 px-2.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-35 cursor-pointer"
+            title="Up one folder"
           >
             <ArrowUp className="w-3.5 h-3.5" />
           </button>
@@ -647,7 +675,7 @@ const SelectDirectoryModal: React.FC = () => {
             type="text"
             value={cwd}
             onChange={(e) => setCwd(e.target.value)}
-            className="flex-1 h-7 px-2 rounded-md text-xs font-mono bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            className="flex-1 h-8 px-2.5 rounded-md text-xs font-mono bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
           />
         </div>
 
@@ -661,18 +689,35 @@ const SelectDirectoryModal: React.FC = () => {
               No subfolders
             </div>
           ) : (
-            dirs.map((d) => (
-              <div
-                key={d.path}
-                onDoubleClick={() => setCwd(d.path)}
-                onClick={() => setCwd(d.path)}
-                className="px-3 py-1.5 flex items-center gap-2 text-xs text-zinc-800 dark:text-zinc-200 hover:bg-indigo-500/10 cursor-pointer"
-              >
-                <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                <span className="truncate">{d.name}</span>
-              </div>
-            ))
+            dirs.map((d) => {
+              const isSelected = selectedPath === d.path;
+              return (
+                <div
+                  key={d.path}
+                  onClick={() => setSelectedPath(isSelected ? null : d.path)}
+                  onDoubleClick={() => {
+                    setSelectedPath(null);
+                    setCwd(d.path);
+                  }}
+                  className={`px-3 py-1.5 flex items-center gap-2 text-xs cursor-pointer select-none transition-colors ${
+                    isSelected
+                      ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-medium"
+                      : "text-zinc-800 dark:text-zinc-200 hover:bg-indigo-500/10"
+                  }`}
+                >
+                  <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="truncate">{d.name}</span>
+                </div>
+              );
+            })
           )}
+        </div>
+
+        <div className="flex items-center justify-between text-[11px] text-zinc-500 px-0.5">
+          <span className="truncate font-mono" title={targetDir}>
+            Target: {targetDir}
+          </span>
+          <span className="shrink-0 ml-2 text-zinc-400">Double-click to open</span>
         </div>
       </div>
 
@@ -680,7 +725,7 @@ const SelectDirectoryModal: React.FC = () => {
         <button
           type="button"
           onClick={close}
-          className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
         >
           Cancel
         </button>
@@ -693,11 +738,11 @@ const SelectDirectoryModal: React.FC = () => {
               modal.panelId,
               modal.tabId,
               paths,
-              cwd,
+              targetDir,
               modal.mode
             );
           }}
-          className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
         >
           {modal.mode === "move" ? "Move Here" : "Copy Here"}
         </button>
@@ -724,6 +769,7 @@ const PermissionLintModal: React.FC = () => {
     activePanel?.serial ||
     devices.find((d) => d.state === "device")?.serial ||
     "";
+  const activeDevice = devices.find((d) => d.serial === serial);
 
   const [rootPath, setRootPath] = useState("/data/local/tmp");
   const [useRoot, setUseRoot] = useState(false);
@@ -788,17 +834,37 @@ const PermissionLintModal: React.FC = () => {
 
   return (
     <ModalBackdrop onClose={() => setOpen(false)} widthClass="max-w-2xl">
-      <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 text-indigo-500" />
-          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+      <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldAlert className="w-4 h-4 text-indigo-500 shrink-0" />
+          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
             Permission Security Lint
           </h3>
+          <span
+            title={serial ? `${activeDevice?.model || serial} (${serial})` : "No connected device"}
+            className={`h-5 px-2 rounded-full text-[10px] font-medium border flex items-center gap-1 max-w-[160px] shrink-0 ${
+              serial
+                ? "bg-zinc-100 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300"
+                : "bg-zinc-100/70 dark:bg-zinc-900 border-zinc-200/70 dark:border-zinc-800 text-zinc-400"
+            }`}
+          >
+            {serial ? (
+              activeDevice?.isWifi ? (
+                <Wifi className="w-2.5 h-2.5 text-indigo-500 shrink-0" />
+              ) : (
+                <Smartphone className="w-2.5 h-2.5 text-indigo-500 shrink-0" />
+              )
+            ) : null}
+            <span className="truncate">
+              {activeDevice?.model || activeDevice?.device || serial || "No device"}
+            </span>
+          </span>
         </div>
         <button
           type="button"
           onClick={() => setOpen(false)}
-          className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+          className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+          aria-label="Close"
         >
           <X className="w-4 h-4" />
         </button>
@@ -908,15 +974,25 @@ const PromptModal: React.FC = () => {
   return (
     <ModalBackdrop onClose={close} widthClass="max-w-sm">
       <form onSubmit={handleSubmit}>
-        <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800">
-          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            {modal.title}
-          </h3>
-          {modal.description && (
-            <p className="text-xs text-zinc-500 mt-0.5 truncate">
-              {modal.description}
-            </p>
-          )}
+        <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              {modal.title}
+            </h3>
+            {modal.description && (
+              <p className="text-xs text-zinc-500 mt-0.5 truncate">
+                {modal.description}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={close}
+            className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+            aria-label="Close"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
         <div className="p-4">
           <input
@@ -932,13 +1008,13 @@ const PromptModal: React.FC = () => {
           <button
             type="button"
             onClick={close}
-            className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="submit"
-            className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
           >
             {modal.confirmLabel || "OK"}
           </button>
@@ -957,10 +1033,23 @@ const ConfirmModal: React.FC = () => {
 
   return (
     <ModalBackdrop onClose={close} widthClass="max-w-sm">
-      <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800">
-        <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-          {modal.title}
-        </h3>
+      <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {modal.danger && (
+            <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
+          )}
+          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+            {modal.title}
+          </h3>
+        </div>
+        <button
+          type="button"
+          onClick={close}
+          className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+          aria-label="Close"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
       <div className="p-4 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
         {modal.message}
@@ -969,7 +1058,7 @@ const ConfirmModal: React.FC = () => {
         <button
           type="button"
           onClick={close}
-          className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
         >
           Cancel
         </button>
@@ -980,7 +1069,7 @@ const ConfirmModal: React.FC = () => {
             close();
             void cb();
           }}
-          className={`h-7 px-3 rounded-md text-xs font-medium text-white cursor-pointer ${
+          className={`h-8 px-3 rounded-md text-xs font-medium text-white cursor-pointer ${
             modal.danger
               ? "bg-rose-600 hover:bg-rose-500"
               : "bg-indigo-600 hover:bg-indigo-500"
@@ -1102,6 +1191,7 @@ const ChmodModal: React.FC = () => {
             type="button"
             onClick={close}
             className="p-1 rounded text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
@@ -1170,7 +1260,7 @@ const ChmodModal: React.FC = () => {
                 type="text"
                 value={octalText}
                 onChange={(e) => handleOctalChange(e.target.value)}
-                className="w-16 h-7 px-2 rounded-md text-xs font-mono text-center bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                className="w-16 h-8 px-2 rounded-md text-xs font-mono text-center bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
             </div>
           </div>
@@ -1192,14 +1282,14 @@ const ChmodModal: React.FC = () => {
           <button
             type="button"
             onClick={close}
-            className="h-7 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={busy || !octalText.trim()}
-            className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white flex items-center gap-1.5 cursor-pointer"
+            className="h-8 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white flex items-center gap-1.5 cursor-pointer"
           >
             {busy && <Loader2 className="w-3 h-3 animate-spin" />}
             <span>{busy ? "Applying..." : "Apply"}</span>

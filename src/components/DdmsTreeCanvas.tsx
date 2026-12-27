@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Crosshair,
-  Maximize2,
-  Minus,
-  Plus,
   ChevronsDownUp,
   ChevronsUpDown,
+  Crosshair,
+  Map as MapIcon,
+  Maximize2,
+  Minus,
+  MousePointerClick,
+  PanelLeft,
+  Plus,
+  Search,
+  X,
 } from "lucide-react";
 import type { LayoutNode, ProfileMetrics } from "../types";
 
@@ -14,7 +19,10 @@ export interface DdmsTreeCanvasProps {
   selectedId: string | null;
   hoveredId: string | null;
   expandedIds: Set<string>;
-  searchQuery: string;
+  searchQuery?: string;
+  onSearchChange?: (query: string) => void;
+  showScreenPreview?: boolean;
+  onToggleScreenPreview?: () => void;
   onSelect: (nodeId: string) => void;
   onHover: (nodeId: string | null) => void;
   onToggleExpand: (nodeId: string) => void;
@@ -22,8 +30,8 @@ export interface DdmsTreeCanvasProps {
   onCollapseAll: () => void;
 }
 
-const CARD_W = 232;
-const CARD_H = 72;
+const CARD_W = 220;
+const CARD_H = 62;
 const H_GAP = 56;
 const V_GAP = 14;
 const CANVAS_PAD = 48;
@@ -173,14 +181,6 @@ function visibilityBadge(vis?: LayoutNode["visibility"]): {
       title: "GONE",
     };
   }
-  if (vis === "VISIBLE") {
-    return {
-      code: "V",
-      cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30",
-      dimmed: false,
-      title: "VISIBLE",
-    };
-  }
   return null;
 }
 
@@ -206,7 +206,10 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
   selectedId,
   hoveredId,
   expandedIds,
-  searchQuery,
+  searchQuery = "",
+  onSearchChange,
+  showScreenPreview,
+  onToggleScreenPreview,
   onSelect,
   onHover,
   onToggleExpand,
@@ -224,6 +227,7 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
     scale: 0.85,
   });
   const [isPanning, setIsPanning] = useState(false);
+  const [minimapOverride, setMinimapOverride] = useState<boolean | null>(null);
   const panRef = useRef<{
     pointerId: number;
     startClientX: number;
@@ -645,6 +649,7 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
 
   const svgWidth = Math.max(layout.bounds.maxX + 100, 1200);
   const svgHeight = Math.max(layout.bounds.maxY + 100, 800);
+  const showMinimap = minimapOverride ?? visibleNodes.length >= 12;
 
   return (
     <div
@@ -669,27 +674,51 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
       {/* Top Floating Canvas Toolbar */}
       <div
         data-canvas-ui="true"
-        className="absolute top-2.5 left-2.5 right-2.5 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none"
+        className="absolute top-2.5 left-2.5 right-2.5 z-20 flex items-center justify-between gap-2 pointer-events-none"
       >
-        <div className="pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded-lg bg-white/90 dark:bg-[#111114]/90 backdrop-blur border border-zinc-200 dark:border-zinc-800 shadow-sm">
+        <div className="pointer-events-auto flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-white/92 dark:bg-[#111114]/92 backdrop-blur border border-zinc-200 dark:border-zinc-800 shadow-sm">
+          {onSearchChange && (
+            <>
+              <div className="relative w-[150px] sm:w-[175px]">
+                <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  placeholder="Filter nodes…"
+                  className="w-full h-6 pl-6 pr-5 rounded text-[11px] bg-zinc-100/80 dark:bg-[#18181b] border border-transparent focus:border-indigo-500/50 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => onSearchChange("")}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    title="Clear filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+              <div className="w-px h-3.5 bg-zinc-200 dark:bg-zinc-800 mx-1" />
+            </>
+          )}
+
           <button
             type="button"
             onClick={fitTree}
-            className="h-6 px-2 rounded text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer transition-colors"
+            className="h-6 w-6 rounded flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
             title="Fit entire visible tree to canvas"
           >
-            <Maximize2 className="w-3 h-3" />
-            <span>Fit Tree</span>
+            <Maximize2 className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             disabled={!selectedId || !layout.nodeMap.has(selectedId)}
             onClick={centerSelected}
-            className="h-6 px-2 rounded text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1 cursor-pointer transition-colors"
+            className="h-6 w-6 rounded flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer transition-colors"
             title="Center canvas on selected view"
           >
-            <Crosshair className="w-3 h-3 text-indigo-500" />
-            <span>Center Selected</span>
+            <Crosshair className="w-3.5 h-3.5 text-indigo-500" />
           </button>
 
           <div className="w-px h-3.5 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
@@ -728,20 +757,49 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
           <button
             type="button"
             onClick={onExpandAll}
-            className="h-6 px-2 rounded text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer transition-colors"
-            title="Expand all tree branches"
+            className="h-6 w-6 rounded flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
+            title="Expand all branches"
           >
-            <ChevronsUpDown className="w-3 h-3" />
-            <span>Expand All</span>
+            <ChevronsUpDown className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onClick={onCollapseAll}
-            className="h-6 px-2 rounded text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer transition-colors"
+            className="h-6 w-6 rounded flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
             title="Collapse tree to root"
           >
-            <ChevronsDownUp className="w-3 h-3" />
-            <span>Collapse</span>
+            <ChevronsDownUp className="w-3.5 h-3.5" />
+          </button>
+
+          {onToggleScreenPreview && (
+            <>
+              <div className="w-px h-3.5 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
+              <button
+                type="button"
+                onClick={onToggleScreenPreview}
+                className={`h-6 w-6 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                  showScreenPreview
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                    : "text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                }`}
+                title={showScreenPreview ? "Hide Screen Preview strip" : "Show Screen Preview strip"}
+              >
+                <PanelLeft className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setMinimapOverride(!showMinimap)}
+            className={`h-6 w-6 rounded flex items-center justify-center cursor-pointer transition-colors ${
+              showMinimap
+                ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                : "text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            }`}
+            title={showMinimap ? "Hide Minimap" : "Show Minimap"}
+          >
+            <MapIcon className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -751,7 +809,7 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
               {layout.matchCount} match{layout.matchCount === 1 ? "" : "es"}
             </span>
           )}
-          <span className="px-2 py-1 rounded-md bg-white/90 dark:bg-[#111114]/90 backdrop-blur border border-zinc-200 dark:border-zinc-800 text-[10.5px] font-mono text-zinc-600 dark:text-zinc-400 shadow-xs">
+          <span className="px-2 py-1 rounded-md bg-white/90 dark:bg-[#111114]/90 backdrop-blur border border-zinc-200 dark:border-zinc-800 text-[10.5px] font-mono text-zinc-500 dark:text-zinc-400 shadow-xs">
             {layout.nodes.length} visible
           </span>
         </div>
@@ -805,7 +863,6 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
           const accent = categoryAccent(node.shortClass);
           const vis = visibilityBadge(node.visibility);
           const resShort = shortResourceId(node.resourceId);
-          const hashLabel = node.viewHash ? `@${node.viewHash}` : `#${node.index}`;
           const secondaryText = resShort
             ? resShort
             : node.text
@@ -853,24 +910,26 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
               />
 
               {/* Card Body */}
-              <div className="flex-1 min-w-0 px-2 py-1.5 flex flex-col justify-between">
-                {/* Row 1: shortClass + @hash + visibility badge */}
+              <div className="flex-1 min-w-0 px-2 py-1 flex flex-col justify-between">
+                {/* Row 1: shortClass + @viewHash (if present) + INVISIBLE/GONE badge only */}
                 <div className="flex items-center gap-1 min-w-0">
                   <span
-                    className={`text-[11.5px] font-semibold truncate ${accent.text}`}
+                    className={`text-[11px] font-semibold truncate ${accent.text}`}
                     title={node.className}
                   >
                     {node.shortClass}
                   </span>
-                  <span
-                    className="text-[9.5px] font-mono text-zinc-400 dark:text-zinc-500 shrink-0"
-                    title={node.viewHash ? `View hash @${node.viewHash}` : `Child index #${node.index}`}
-                  >
-                    {hashLabel}
-                  </span>
+                  {node.viewHash && (
+                    <span
+                      className="text-[9px] font-mono text-zinc-400 dark:text-zinc-500 shrink-0"
+                      title={`View hash @${node.viewHash}`}
+                    >
+                      @{node.viewHash}
+                    </span>
+                  )}
                   {vis && (
                     <span
-                      className={`ml-auto px-1 py-px rounded text-[9px] font-mono font-semibold border shrink-0 leading-tight ${vis.cls}`}
+                      className={`ml-auto px-1 py-px rounded text-[8.5px] font-mono font-semibold border shrink-0 leading-tight ${vis.cls}`}
                       title={`Visibility: ${vis.title}`}
                     >
                       {vis.code}
@@ -878,11 +937,11 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
                   )}
                 </div>
 
-                {/* Row 2: @id/... or text snippet + subtree view count */}
+                {/* Row 2: @id/... or text snippet + compact subtree count badge */}
                 <div className="min-w-0 h-3.5 flex items-center justify-between gap-1.5">
                   {secondaryText ? (
                     <span
-                      className={`text-[10px] truncate ${
+                      className={`text-[9.5px] truncate ${
                         resShort
                           ? "font-mono text-purple-600 dark:text-purple-400"
                           : "text-zinc-600 dark:text-zinc-400"
@@ -892,60 +951,59 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
                       {secondaryText}
                     </span>
                   ) : (
-                    <span className="text-[9.5px] font-mono text-zinc-400/70 dark:text-zinc-600 truncate">
-                      no id
-                    </span>
+                    <span />
                   )}
-                  {hasChildren && typeof node.viewCount === "number" && (
+                  {typeof node.viewCount === "number" && node.viewCount > 1 && (
                     <span
                       className="shrink-0 px-1 py-px rounded bg-zinc-100 dark:bg-zinc-800/90 text-[8.5px] font-mono text-zinc-500 dark:text-zinc-400 tabular-nums"
-                      title={`Subtree contains ${node.viewCount} view${node.viewCount === 1 ? "" : "s"}`}
+                      title={`Subtree contains ${node.viewCount} views`}
                     >
-                      {node.viewCount} {node.viewCount === 1 ? "view" : "views"}
+                      {node.viewCount}
                     </span>
                   )}
                 </div>
 
-                {/* Row 3: Dimensions + 3 Traffic-Light Profile Dots + Clickable + Child Index */}
-                <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono text-zinc-500 dark:text-zinc-400">
-                  <span className="tabular-nums truncate">
-                    {node.bounds.width}×{node.bounds.height} px
-                  </span>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                {/* Row 3: W×H + #index on left; micro clickable icon + 3-dot [M][L][D] profile pill on right */}
+                <div className="flex items-center justify-between gap-1 text-[9px] font-mono text-zinc-500 dark:text-zinc-400">
+                  <div className="flex items-center gap-1.5 min-w-0 truncate">
+                    <span className="tabular-nums truncate">
+                      {node.bounds.width}×{node.bounds.height}
+                    </span>
+                    <span
+                      className="text-zinc-400 dark:text-zinc-500 tabular-nums shrink-0"
+                      title={`Child index #${node.index} · Depth L${node.depth}`}
+                    >
+                      #{node.index}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {node.clickable && (
+                      <span title="Clickable" className="inline-flex items-center text-emerald-500">
+                        <MousePointerClick className="w-2.5 h-2.5" />
+                      </span>
+                    )}
                     {node.profile && (
                       <span
                         className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-zinc-100/90 dark:bg-zinc-800/80 border border-zinc-200/80 dark:border-zinc-700/70"
                         title={formatProfileTooltip(node.profile)}
                       >
                         <span
-                          className={`w-2 h-2 rounded-full ${ratingDotClass(
+                          className={`w-1.5 h-1.5 rounded-full ${ratingDotClass(
                             node.profile.measureRating
                           )}`}
                         />
                         <span
-                          className={`w-2 h-2 rounded-full ${ratingDotClass(
+                          className={`w-1.5 h-1.5 rounded-full ${ratingDotClass(
                             node.profile.layoutRating
                           )}`}
                         />
                         <span
-                          className={`w-2 h-2 rounded-full ${ratingDotClass(
+                          className={`w-1.5 h-1.5 rounded-full ${ratingDotClass(
                             node.profile.drawRating
                           )}`}
                         />
                       </span>
                     )}
-                    {node.clickable && (
-                      <span
-                        className="w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-500/20"
-                        title="Clickable"
-                      />
-                    )}
-                    <span
-                      className="text-[9px] text-zinc-400 dark:text-zinc-500 tabular-nums"
-                      title={`Child index #${node.index} · Depth L${node.depth}`}
-                    >
-                      #{node.index}
-                    </span>
                   </div>
                 </div>
               </div>
@@ -977,71 +1035,52 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
         })}
       </div>
 
-      {/* Bottom-Left Floating Metrics Strip + Controls Hint */}
-      <div
-        data-canvas-ui="true"
-        className="absolute bottom-2.5 left-2.5 z-20 flex flex-col items-start gap-1.5 pointer-events-none max-w-[calc(100%-210px)]"
-      >
-        {(() => {
-          const sel = selectedId ? layout.allNodeMap.get(selectedId) ?? null : null;
-          if (!sel || (!sel.profile && typeof sel.viewCount !== "number")) {
-            return null;
-          }
-          const vc = typeof sel.viewCount === "number" ? sel.viewCount : null;
-          const p = sel.profile;
-          return (
-            <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/95 dark:bg-[#111114]/95 backdrop-blur border border-indigo-500/35 shadow-md text-[10.5px] font-mono text-zinc-700 dark:text-zinc-200">
-              <span className="font-semibold text-indigo-600 dark:text-indigo-400">
-                {sel.shortClass}
-              </span>
-              {vc !== null && (
-                <>
-                  <span className="text-zinc-300 dark:text-zinc-700">·</span>
-                  <span className="tabular-nums text-zinc-600 dark:text-zinc-300">
-                    {vc} {vc === 1 ? "view" : "views"}
-                  </span>
-                </>
-              )}
-              {p && (
-                <>
-                  <span className="text-zinc-300 dark:text-zinc-700">·</span>
-                  <span className="inline-flex items-center gap-1 tabular-nums">
-                    <span
-                      className={`w-2 h-2 rounded-full ${ratingDotClass(
-                        p.measureRating
-                      )}`}
-                    />
-                    <span>M: {p.measureMs.toFixed(3)}ms</span>
-                  </span>
-                  <span className="text-zinc-300 dark:text-zinc-700">·</span>
-                  <span className="inline-flex items-center gap-1 tabular-nums">
-                    <span
-                      className={`w-2 h-2 rounded-full ${ratingDotClass(
-                        p.layoutRating
-                      )}`}
-                    />
-                    <span>L: {p.layoutMs.toFixed(3)}ms</span>
-                  </span>
-                  <span className="text-zinc-300 dark:text-zinc-700">·</span>
-                  <span className="inline-flex items-center gap-1 tabular-nums">
-                    <span
-                      className={`w-2 h-2 rounded-full ${ratingDotClass(
-                        p.drawRating
-                      )}`}
-                    />
-                    <span>D: {p.drawMs.toFixed(3)}ms</span>
-                  </span>
-                </>
-              )}
-            </div>
-          );
-        })()}
-        <div className="px-2 py-0.5 rounded bg-white/85 dark:bg-[#111114]/85 backdrop-blur border border-zinc-200 dark:border-zinc-800 text-[10px] text-zinc-500">
-          Drag: pan · Wheel: zoom · Double-click card: toggle children
-        </div>
-      </div>
+      {/* Bottom-Left Selected Node Profiling Strip (shown only when profile metrics exist) */}
+      {(() => {
+        const sel = selectedId ? layout.allNodeMap.get(selectedId) ?? null : null;
+        const p = sel?.profile;
+        if (!sel || !p) return null;
+        return (
+          <div
+            data-canvas-ui="true"
+            className="absolute bottom-2.5 left-2.5 z-20 pointer-events-auto flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/95 dark:bg-[#111114]/95 backdrop-blur border border-indigo-500/35 shadow-md text-[10.5px] font-mono text-zinc-700 dark:text-zinc-200 max-w-[calc(100%-210px)]"
+          >
+            <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+              {sel.shortClass}
+            </span>
+            <span className="text-zinc-300 dark:text-zinc-700">·</span>
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <span
+                className={`w-2 h-2 rounded-full ${ratingDotClass(
+                  p.measureRating
+                )}`}
+              />
+              <span>M: {p.measureMs.toFixed(3)}ms</span>
+            </span>
+            <span className="text-zinc-300 dark:text-zinc-700">·</span>
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <span
+                className={`w-2 h-2 rounded-full ${ratingDotClass(
+                  p.layoutRating
+                )}`}
+              />
+              <span>L: {p.layoutMs.toFixed(3)}ms</span>
+            </span>
+            <span className="text-zinc-300 dark:text-zinc-700">·</span>
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <span
+                className={`w-2 h-2 rounded-full ${ratingDotClass(
+                  p.drawRating
+                )}`}
+              />
+              <span>D: {p.drawMs.toFixed(3)}ms</span>
+            </span>
+          </div>
+        );
+      })()}
 
-      {/* Bottom-Right Floating Tree Overview Minimap (180x110px) */}
+      {/* Bottom-Right Floating Tree Overview Minimap (180x110px, toggleable) */}
+      {showMinimap && (
       <div
         data-canvas-ui="true"
         className="absolute bottom-2.5 right-2.5 z-20 rounded-lg bg-white/92 dark:bg-[#111114]/92 backdrop-blur border border-zinc-200 dark:border-zinc-800 shadow-md overflow-hidden"
@@ -1110,6 +1149,7 @@ export const DdmsTreeCanvas: React.FC<DdmsTreeCanvasProps> = ({
           />
         </svg>
       </div>
+      )}
     </div>
   );
 };

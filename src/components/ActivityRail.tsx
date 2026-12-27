@@ -1,19 +1,15 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Activity,
-  Command,
-  Eye,
-  EyeOff,
-  FileText,
-  Info,
+  Folder,
   Layers,
   MonitorSmartphone,
-  Moon,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   ScrollText,
   Search,
   ShieldAlert,
-  Sun,
   Terminal,
   Wrench,
 } from "lucide-react";
@@ -22,34 +18,152 @@ import {
   useExplorerStore,
 } from "../store/useExplorerStore";
 
-const RAIL_TOOLS: Array<{
-  id: Exclude<RightDockMode, null>;
+const RAIL_STORAGE_KEY = "de.railExpanded";
+
+type RailItem =
+  | {
+      kind: "files";
+      id: "files";
+      label: string;
+      shortcut?: string;
+      icon: React.FC<{ className?: string }>;
+    }
+  | {
+      kind: "dock";
+      id: Exclude<RightDockMode, null>;
+      label: string;
+      shortcut?: string;
+      icon: React.FC<{ className?: string }>;
+    }
+  | {
+      kind: "lint";
+      id: "lint";
+      label: string;
+      shortcut?: string;
+      icon: React.FC<{ className?: string }>;
+    };
+
+const RAIL_GROUPS: Array<{
   label: string;
-  shortcut?: string;
-  icon: React.FC<{ className?: string }>;
+  items: RailItem[];
 }> = [
-  { id: "mirror", label: "Live Mirror", shortcut: "Low-lag screen", icon: MonitorSmartphone },
-  { id: "layout", label: "Layout Inspector", shortcut: "Hierarchy & bounds", icon: Layers },
-  { id: "apps", label: "Package Manager", shortcut: "Apps & APKs", icon: Package },
-  { id: "logcat", label: "Logcat Stream", shortcut: "Live logs", icon: ScrollText },
-  { id: "shell", label: "ADB Shell", shortcut: "Interactive terminal", icon: Terminal },
-  { id: "search", label: "Device Search", shortcut: "Ctrl+Shift+F", icon: Search },
-  { id: "dashboard", label: "Device Dashboard", shortcut: "System & storage", icon: Activity },
-  { id: "tools", label: "Device Tools", shortcut: "Capture & Wireless", icon: Wrench },
-  { id: "preview", label: "Quick Preview", shortcut: "Space", icon: FileText },
+  {
+    label: "Workspace",
+    items: [
+      { kind: "files", id: "files", label: "Files", icon: Folder },
+      {
+        kind: "dock",
+        id: "search",
+        label: "Search",
+        shortcut: "Ctrl+Shift+F",
+        icon: Search,
+      },
+    ],
+  },
+  {
+    label: "Screen",
+    items: [
+      {
+        kind: "dock",
+        id: "mirror",
+        label: "Live Mirror",
+        shortcut: "Low-lag screen",
+        icon: MonitorSmartphone,
+      },
+      {
+        kind: "dock",
+        id: "layout",
+        label: "Layout Inspector",
+        shortcut: "Hierarchy & bounds",
+        icon: Layers,
+      },
+    ],
+  },
+  {
+    label: "Debug",
+    items: [
+      {
+        kind: "dock",
+        id: "logcat",
+        label: "Logcat",
+        shortcut: "Live logs",
+        icon: ScrollText,
+      },
+      {
+        kind: "dock",
+        id: "shell",
+        label: "ADB Shell",
+        shortcut: "Interactive terminal",
+        icon: Terminal,
+      },
+    ],
+  },
+  {
+    label: "System",
+    items: [
+      {
+        kind: "dock",
+        id: "apps",
+        label: "Apps",
+        shortcut: "Packages & APKs",
+        icon: Package,
+      },
+      {
+        kind: "dock",
+        id: "dashboard",
+        label: "Dashboard",
+        shortcut: "System & storage",
+        icon: Activity,
+      },
+      {
+        kind: "dock",
+        id: "tools",
+        label: "Tools",
+        shortcut: "Capture & Wireless",
+        icon: Wrench,
+      },
+      {
+        kind: "lint",
+        id: "lint",
+        label: "Security Lint",
+        shortcut: "Permission audit",
+        icon: ShieldAlert,
+      },
+    ],
+  },
 ];
+
+function loadInitialExpanded(): boolean {
+  try {
+    const raw = window.localStorage.getItem(RAIL_STORAGE_KEY);
+    return raw === "true" || raw === "1";
+  } catch {
+    return false;
+  }
+}
 
 export const ActivityRail: React.FC = () => {
   const rightDock = useExplorerStore((s) => s.rightDock);
+  const dockFullWidth = useExplorerStore((s) => s.dockFullWidth);
   const setRightDock = useExplorerStore((s) => s.setRightDock);
   const setDockFullWidth = useExplorerStore((s) => s.setDockFullWidth);
-  const settings = useExplorerStore((s) => s.settings);
-  const updateSettings = useExplorerStore((s) => s.updateSettings);
   const setPermissionLintOpen = useExplorerStore((s) => s.setPermissionLintOpen);
-  const setCommandPaletteOpen = useExplorerStore((s) => s.setCommandPaletteOpen);
-  const setAboutModalOpen = useExplorerStore((s) => s.setAboutModalOpen);
 
-  const handleToolClick = (id: Exclude<RightDockMode, null>) => {
+  const [expanded, setExpanded] = useState<boolean>(loadInitialExpanded);
+
+  const toggleExpanded = () => {
+    setExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(RAIL_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleDockClick = (id: Exclude<RightDockMode, null>) => {
     if (rightDock === id) {
       setRightDock(null);
       setDockFullWidth(false);
@@ -61,100 +175,114 @@ export const ActivityRail: React.FC = () => {
     }
   };
 
+  const handleFilesClick = () => {
+    setRightDock(null);
+    setDockFullWidth(false);
+  };
+
+  const filesActive = !rightDock || !dockFullWidth;
+
   return (
     <nav
-      aria-label="Developer Tools"
-      className="w-12 shrink-0 h-full flex flex-col items-center justify-between py-2 bg-white dark:bg-[#0d0d10] border-r border-zinc-200 dark:border-zinc-800/90 select-none z-20"
+      aria-label="Workspace Navigation"
+      className={`${
+        expanded ? "w-44" : "w-12"
+      } shrink-0 h-full flex flex-col justify-between py-2 bg-white dark:bg-[#0d0d10] border-r border-zinc-200 dark:border-zinc-800/90 select-none z-20 transition-[width] duration-150 ease-out`}
     >
-      {/* Top: Developer Tool Launchers */}
-      <div className="flex flex-col items-center gap-1 w-full px-1.5">
-        {RAIL_TOOLS.map((tool) => {
-          const Icon = tool.icon;
-          const active = rightDock === tool.id;
-          return (
-            <button
-              key={tool.id}
-              type="button"
-              onClick={() => handleToolClick(tool.id)}
-              title={tool.shortcut ? `${tool.label} (${tool.shortcut})` : tool.label}
-              className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-all cursor-pointer group ${
-                active
-                  ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shadow-xs"
-                  : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
-              }`}
-            >
-              {active && (
-                <span className="absolute -left-1.5 top-2 bottom-2 w-[3px] rounded-r-full bg-indigo-500" />
-              )}
-              <Icon className="w-[17px] h-[17px]" />
-            </button>
-          );
-        })}
+      {/* Grouped Tool Launchers */}
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col px-1.5 gap-1">
+        {RAIL_GROUPS.map((group, groupIdx) => (
+          <div key={group.label} className="flex flex-col gap-0.5">
+            {groupIdx > 0 && (
+              <div
+                className={`${
+                  expanded ? "mx-2 my-1.5" : "mx-auto w-6 my-1"
+                } h-px bg-zinc-200/90 dark:bg-zinc-800/90`}
+              />
+            )}
+            {expanded && (
+              <div className="px-2 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500 truncate">
+                {group.label}
+              </div>
+            )}
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active =
+                item.kind === "files"
+                  ? filesActive
+                  : item.kind === "dock"
+                  ? rightDock === item.id
+                  : false;
+              const isLint = item.kind === "lint";
 
-        <div className="w-6 h-px bg-zinc-200 dark:bg-zinc-800 my-1" />
+              const onClick = () => {
+                if (item.kind === "files") {
+                  handleFilesClick();
+                } else if (item.kind === "dock") {
+                  handleDockClick(item.id);
+                } else {
+                  setPermissionLintOpen(true);
+                }
+              };
 
-        <button
-          type="button"
-          onClick={() => setPermissionLintOpen(true)}
-          title="Permission Security Lint"
-          className="w-9 h-9 rounded-lg flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-all cursor-pointer"
-        >
-          <ShieldAlert className="w-[17px] h-[17px]" />
-        </button>
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={onClick}
+                  title={
+                    item.shortcut
+                      ? `${item.label} (${item.shortcut})`
+                      : item.label
+                  }
+                  className={`relative h-8 rounded-lg flex items-center transition-colors cursor-pointer ${
+                    expanded
+                      ? "w-full px-2.5 gap-2.5 justify-start"
+                      : "w-9 mx-auto justify-center"
+                  } ${
+                    active
+                      ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 font-medium"
+                      : isLint
+                      ? "text-zinc-500 dark:text-zinc-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+                  }`}
+                >
+                  {active && (
+                    <span
+                      className={`absolute top-1.5 bottom-1.5 w-[3px] rounded-r-full bg-indigo-500 ${
+                        expanded ? "-left-1.5" : "-left-1.5"
+                      }`}
+                    />
+                  )}
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {expanded && (
+                    <span className="text-xs truncate">{item.label}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ))}
       </div>
 
-      {/* Bottom: Utilities & About */}
-      <div className="flex flex-col items-center gap-1 w-full px-1.5">
+      {/* Bottom: Collapse / Expand Toggle */}
+      <div className="pt-2 mt-1 border-t border-zinc-200/80 dark:border-zinc-800/80 px-1.5">
         <button
           type="button"
-          onClick={() => setCommandPaletteOpen(true)}
-          title="Command Palette (Ctrl+K)"
-          className="w-9 h-9 rounded-lg flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-all cursor-pointer"
-        >
-          <Command className="w-[16px] h-[16px]" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => updateSettings({ showHidden: !settings.showHidden })}
-          title={settings.showHidden ? "Hide dotfiles" : "Show hidden dotfiles"}
-          className={`w-9 h-9 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
-            settings.showHidden
-              ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
-              : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+          onClick={toggleExpanded}
+          title={expanded ? "Collapse navigation" : "Expand navigation"}
+          className={`h-8 rounded-lg flex items-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer ${
+            expanded
+              ? "w-full px-2.5 gap-2.5 justify-start"
+              : "w-9 mx-auto justify-center"
           }`}
         >
-          {settings.showHidden ? (
-            <Eye className="w-[16px] h-[16px]" />
+          {expanded ? (
+            <PanelLeftClose className="w-4 h-4 shrink-0" />
           ) : (
-            <EyeOff className="w-[16px] h-[16px]" />
+            <PanelLeftOpen className="w-4 h-4 shrink-0" />
           )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            updateSettings({
-              theme: settings.theme === "dark" ? "light" : "dark",
-            })
-          }
-          title={`Switch to ${settings.theme === "dark" ? "light" : "dark"} theme`}
-          className="w-9 h-9 rounded-lg flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-all cursor-pointer"
-        >
-          {settings.theme === "dark" ? (
-            <Sun className="w-[16px] h-[16px] text-amber-400" />
-          ) : (
-            <Moon className="w-[16px] h-[16px] text-indigo-600" />
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setAboutModalOpen(true)}
-          title="About Device Explorer — by Natxus0898"
-          className="w-9 h-9 rounded-lg flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-indigo-500 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-all cursor-pointer"
-        >
-          <Info className="w-[16px] h-[16px]" />
+          {expanded && <span className="text-xs truncate">Collapse</span>}
         </button>
       </div>
     </nav>

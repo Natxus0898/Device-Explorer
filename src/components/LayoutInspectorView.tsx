@@ -17,18 +17,17 @@ import {
   GitCompareArrows,
   GitFork,
   Image,
-  Info,
   Layers,
   LayoutPanelLeft,
   Loader2,
-  Maximize2,
+  MoreHorizontal,
   MousePointerClick,
-  PanelLeft,
   RefreshCw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   X,
   ZoomIn,
   ZoomOut,
@@ -44,6 +43,7 @@ import type {
 } from "../types";
 import { DdmsTreeCanvas } from "./DdmsTreeCanvas";
 import { SnapshotDiffView } from "./SnapshotDiffView";
+import { PopoverButton, useDockSerial } from "./ui/DockPrimitives";
 
 export interface LayoutInspectorViewProps {
   serial?: string;
@@ -174,36 +174,8 @@ const layoutCaptureCache = new Map<string, LayoutCaptureResponse>();
 export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   serial: propSerial,
 }) => {
-  const devices = useExplorerStore((s) => s.devices);
-  const panels = useExplorerStore((s) => s.panels);
-  const activePanelId = useExplorerStore((s) => s.activePanelId);
   const addToast = useExplorerStore((s) => s.addToast);
-
-  const onlineDevices = useMemo(
-    () => devices.filter((d) => d.state === "device"),
-    [devices]
-  );
-  const activePanel = useMemo(
-    () => panels.find((p) => p.id === activePanelId) ?? panels[0],
-    [panels, activePanelId]
-  );
-  const fallbackSerial = activePanel?.serial || onlineDevices[0]?.serial || "";
-  const [selectedSerial, setSelectedSerial] = useState<string>(
-    propSerial ?? fallbackSerial
-  );
-
-  useEffect(() => {
-    if (propSerial !== undefined) {
-      setSelectedSerial(propSerial);
-    } else if (
-      fallbackSerial &&
-      (!selectedSerial || !onlineDevices.some((d) => d.serial === selectedSerial))
-    ) {
-      setSelectedSerial(fallbackSerial);
-    }
-  }, [propSerial, fallbackSerial, onlineDevices, selectedSerial]);
-
-  const serial = propSerial ?? selectedSerial;
+  const serial = useDockSerial(propSerial);
 
   // Capture state (instant restore from cache per serial)
   const [capture, setCapture] = useState<LayoutCaptureResponse | null>(() =>
@@ -251,10 +223,28 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   // Snapshots & Device Capabilities
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([]);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
-  const [savePopoverOpen, setSavePopoverOpen] = useState(false);
   const [snapshotLabel, setSnapshotLabel] = useState("");
   const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
-  const [capPopoverOpen, setCapPopoverOpen] = useState(false);
+
+  // Restore cached capture when shared dock serial changes
+  const prevSerialRef = useRef<string>(serial);
+  useEffect(() => {
+    if (prevSerialRef.current === serial) return;
+    prevSerialRef.current = serial;
+    const cached = serial ? layoutCaptureCache.get(serial) ?? null : null;
+    setCapture(cached);
+    setSelectedId(cached?.root.id ?? null);
+    setHoveredId(null);
+    setTooltipNode(null);
+    setSelectedWindowKey("top");
+    const nextExpanded = new Set<string>();
+    if (cached) {
+      for (const n of flattenNodes(cached.root)) {
+        if (n.depth <= 5 && n.children.length > 0) nextExpanded.add(n.id);
+      }
+    }
+    setExpandedIds(nextExpanded);
+  }, [serial]);
 
   // Attributes panel tabs & PropertyViewer state
   const [attrTab, setAttrTab] = useState<"summary" | "properties">("summary");
@@ -400,7 +390,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   }, [serial]);
 
   const handleSaveSnapshot = useCallback(
-    async (labelOverride?: string) => {
+    async (labelOverride?: string, onClose?: () => void) => {
       if (!serial) {
         addToast("error", "No connected device available");
         return;
@@ -411,7 +401,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
         const meta = capture
           ? await api.saveLayoutSnapshot(serial, trimmed, capture)
           : await api.captureAndSaveSnapshot(serial, trimmed, captureSource);
-        setSavePopoverOpen(false);
+        onClose?.();
         setSnapshotLabel("");
         await refreshSnapshots();
         const ts = meta.timestampIso
@@ -906,11 +896,11 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     }
   };
 
-  const toggleBtnCls = (active: boolean) =>
-    `h-7 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 border transition-colors cursor-pointer ${
+  const floatingToggleCls = (active: boolean) =>
+    `h-6 px-2 rounded text-[10.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
       active
-        ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-600 dark:text-indigo-400"
-        : "bg-zinc-100 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+        ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+        : "text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
     }`;
 
   const nodeSeqMap = useMemo(() => {
@@ -1180,8 +1170,70 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
       { label: "XPath", value: selectedNode.xpath, mono: true },
     ];
 
+    const rawProperties = selectedNode.properties ?? {};
+    const propCategories = Object.keys(rawProperties).filter(
+      (k) => (rawProperties[k]?.length ?? 0) > 0
+    );
+    const hasProperties = propCategories.length > 0;
+    const activeAttrTab = hasProperties ? attrTab : "summary";
+    const sortedPropCategories = [...propCategories].sort((a, b) => {
+      const ia = PROPERTY_CATEGORY_ORDER.indexOf(a.toLowerCase());
+      const ib = PROPERTY_CATEGORY_ORDER.indexOf(b.toLowerCase());
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    const normPropSearch = propSearch.trim().toLowerCase();
+    const totalPropCount = propCategories.reduce(
+      (acc, cat) => acc + (rawProperties[cat]?.length ?? 0),
+      0
+    );
+
+    const togglePropGroup = (cat: string) => {
+      setCollapsedPropGroups((prev) => {
+        const next = new Set(prev);
+        if (next.has(cat)) next.delete(cat);
+        else next.add(cat);
+        return next;
+      });
+    };
+
     return (
       <div className="h-full flex flex-col bg-white dark:bg-[#111114] min-h-0 overflow-y-auto">
+        {/* Summary | Properties Segmented Toggle (when node has JDWP/raw properties) */}
+        {hasProperties && (
+          <div className="shrink-0 px-2.5 pt-2 pb-1.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+            <div className="inline-flex w-full rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setAttrTab("summary")}
+                className={`flex-1 h-6 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                  activeAttrTab === "summary"
+                    ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                Summary
+              </button>
+              <button
+                type="button"
+                onClick={() => setAttrTab("properties")}
+                className={`flex-1 h-6 rounded text-[11px] font-medium flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  activeAttrTab === "properties"
+                    ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                <span>Properties</span>
+                <span className="text-[9.5px] font-mono text-zinc-400">
+                  {totalPropCount}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Selected Node Header + Quick Actions */}
         <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2">
           <div className="flex items-center justify-between gap-2">
@@ -1198,7 +1250,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
             <button
               type="button"
               onClick={() => void handleTapSelectedCenter()}
-              className="shrink-0 h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-500 hover:bg-indigo-600 text-white flex items-center gap-1 shadow-sm transition-colors cursor-pointer"
+              className="shrink-0 h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
               title={`Send tap at (${centerX}, ${centerY})`}
             >
               <Crosshair className="w-3 h-3" />
@@ -1251,55 +1303,223 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
           </div>
         </div>
 
-        {/* State Pills */}
-        <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
-            State Flags
-          </div>
-          <div className="flex flex-wrap gap-1">
-            {STATE_PILLS.map(({ key, label }) => {
-              const active = Boolean(selectedNode[key]);
-              return (
-                <span
-                  key={label}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
-                    active
-                      ? "bg-indigo-500/15 border-indigo-500/35 text-indigo-600 dark:text-indigo-300 font-medium"
-                      : "bg-zinc-50 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-400 dark:text-zinc-600"
-                  }`}
-                >
-                  {label}
-                </span>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Property Table */}
-        <div className="flex-1 p-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
-            Attributes
-          </div>
-          <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden divide-y divide-zinc-200 dark:divide-zinc-800/80">
-            {propsList.map((row) => (
-              <div
-                key={row.label}
-                className="grid grid-cols-[92px_1fr] gap-2 px-2 py-1.5 text-[11px] bg-zinc-50/50 dark:bg-[#18181b]/40"
+        {/* Progressive-Disclosure Live JDWP Action Bar */}
+        {isJdwpLive && (
+          <div className="shrink-0 px-2.5 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-indigo-500/[0.04] space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
+                <Sparkles className="w-3 h-3" />
+                <span>Live JDWP</span>
+              </span>
+              {ddmsActionLoading && (
+                <Loader2 className="w-3 h-3 animate-spin text-indigo-500" />
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                disabled={Boolean(ddmsActionLoading)}
+                onClick={() => void handleDdmsProfile()}
+                className="h-6 px-2 rounded text-[10px] font-medium bg-indigo-500/12 hover:bg-indigo-500/20 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                title="Profile Measure / Layout / Draw timing on this subtree"
               >
-                <span className="text-zinc-500 dark:text-zinc-400 font-medium truncate">
-                  {row.label}
-                </span>
-                <span
-                  className={`text-zinc-900 dark:text-zinc-100 break-all select-text ${
-                    row.mono ? "font-mono text-[10.5px]" : ""
-                  }`}
-                >
-                  {row.value}
-                </span>
-              </div>
-            ))}
+                <Activity className="w-3 h-3" />
+                <span>Profile [M][L][D]</span>
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(ddmsActionLoading)}
+                onClick={() => void handleDdmsCaptureView()}
+                className="h-6 px-2 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                title="Capture isolated view bitmap (Display View)"
+              >
+                <Image className="w-3 h-3" />
+                <span>Display View</span>
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(ddmsActionLoading)}
+                onClick={() => void handleDdmsViewAction("invalidate")}
+                className="h-6 px-2 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 cursor-pointer disabled:opacity-40"
+                title="Call View.invalidate() on device"
+              >
+                Invalidate
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(ddmsActionLoading)}
+                onClick={() => void handleDdmsViewAction("request_layout")}
+                className="h-6 px-2 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 cursor-pointer disabled:opacity-40"
+                title="Call View.requestLayout() on device"
+              >
+                Request Layout
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(ddmsActionLoading)}
+                onClick={() => void handleDdmsViewAction("dump_displaylist")}
+                className="h-6 px-2 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 cursor-pointer disabled:opacity-40"
+                title="Dump View DisplayList to logcat"
+              >
+                DisplayList
+              </button>
+            </div>
           </div>
-        </div>
+        )}
+
+        {activeAttrTab === "properties" ? (
+          /* Categorized PropertyViewer */
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="shrink-0 p-2 border-b border-zinc-200 dark:border-zinc-800">
+              <div className="relative">
+                <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={propSearch}
+                  onChange={(e) => setPropSearch(e.target.value)}
+                  placeholder="Filter properties…"
+                  className="w-full h-7 pl-6 pr-6 rounded-md text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                {propSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setPropSearch("")}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
+              {sortedPropCategories.map((cat) => {
+                const items = (rawProperties[cat] ?? []).filter((item) => {
+                  if (!normPropSearch) return true;
+                  return (
+                    cat.toLowerCase().includes(normPropSearch) ||
+                    item.name.toLowerCase().includes(normPropSearch) ||
+                    item.value.toLowerCase().includes(normPropSearch)
+                  );
+                });
+                if (items.length === 0) return null;
+                const isCollapsed = normPropSearch
+                  ? false
+                  : collapsedPropGroups.has(cat);
+
+                return (
+                  <div
+                    key={cat}
+                    className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => togglePropGroup(cat)}
+                      className="w-full px-2 py-1.5 bg-zinc-50 dark:bg-[#18181b] hover:bg-zinc-100 dark:hover:bg-zinc-800/80 flex items-center justify-between gap-2 text-left cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3 h-3 text-zinc-400" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3 text-zinc-400" />
+                        )}
+                        <span>{cat}</span>
+                      </span>
+                      <span className="text-[9.5px] font-mono text-zinc-400">
+                        {items.length}
+                      </span>
+                    </button>
+                    {!isCollapsed && (
+                      <div className="divide-y divide-zinc-200/70 dark:divide-zinc-800/70">
+                        {items.map((item) => {
+                          const key = `prop:${cat}:${item.name}`;
+                          const isCopied = copiedKey === key;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              onClick={() =>
+                                void copyValue(key, item.value, item.name)
+                              }
+                              title="Click to copy value"
+                              className="w-full grid grid-cols-[minmax(88px,42%)_1fr_auto] items-start gap-1.5 px-2 py-1 text-left text-[10.5px] hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors cursor-pointer group"
+                            >
+                              <span className="font-mono text-zinc-500 dark:text-zinc-400 truncate">
+                                {item.name}
+                              </span>
+                              <span className="font-mono text-zinc-900 dark:text-zinc-100 break-all">
+                                {item.value}
+                              </span>
+                              <span className="pt-0.5 text-zinc-400 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                                {isCopied ? (
+                                  <Check className="w-3 h-3 text-emerald-500 opacity-100" />
+                                ) : (
+                                  <Copy className="w-2.5 h-2.5" />
+                                )}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* State Pills */}
+            <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
+                State Flags
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {STATE_PILLS.map(({ key, label }) => {
+                  const active = Boolean(selectedNode[key]);
+                  return (
+                    <span
+                      key={label}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                        active
+                          ? "bg-indigo-500/15 border-indigo-500/35 text-indigo-600 dark:text-indigo-300 font-medium"
+                          : "bg-zinc-50 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-400 dark:text-zinc-600"
+                      }`}
+                    >
+                      {label}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Property Table */}
+            <div className="flex-1 p-2.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
+                Attributes
+              </div>
+              <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden divide-y divide-zinc-200 dark:divide-zinc-800/80">
+                {propsList.map((row) => (
+                  <div
+                    key={row.label}
+                    className="grid grid-cols-[92px_1fr] gap-2 px-2 py-1.5 text-[11px] bg-zinc-50/50 dark:bg-[#18181b]/40"
+                  >
+                    <span className="text-zinc-500 dark:text-zinc-400 font-medium truncate">
+                      {row.label}
+                    </span>
+                    <span
+                      className={`text-zinc-900 dark:text-zinc-100 break-all select-text ${
+                        row.mono ? "font-mono text-[10.5px]" : ""
+                      }`}
+                    >
+                      {row.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     );
   };
@@ -1309,459 +1529,392 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
       ref={rootRef}
       className="h-full w-full flex flex-col bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 overflow-hidden select-none"
     >
-      {/* Top Toolbar */}
-      <div className="shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Capture + Source Selector + App Dropdown */}
-        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-          <button
-            type="button"
-            disabled={!serial || loading}
-            onClick={() => void handleCapture()}
-            className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-500 hover:bg-indigo-600 disabled:opacity-40 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer shrink-0"
-          >
-            {loading ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
-            )}
-            <span>{capture ? "Refresh" : "Capture"}</span>
-          </button>
+      {/* Single-Row Calm Header (h-11 / 44px) */}
+      {(() => {
+        const selectedWin = activeWindows.find(
+          (w) => windowOptionKey(w) === selectedWindowKey
+        );
+        const capMode = !capabilities
+          ? "unknown"
+          : capabilities.isRooted || capabilities.adbdRoot
+          ? "rooted"
+          : capabilities.isDebuggableBuild
+          ? "debug"
+          : "production";
+        const capDotCls =
+          capMode === "rooted"
+            ? "bg-amber-500"
+            : capMode === "debug"
+            ? "bg-indigo-500"
+            : capMode === "production"
+            ? "bg-sky-500"
+            : "bg-zinc-400";
+        const capLabel =
+          capMode === "rooted"
+            ? "Rooted"
+            : capMode === "debug"
+            ? "Debug Build"
+            : "Production (Unrooted)";
+        const targetPillLabel =
+          captureSource === "uiautomator"
+            ? "UIAutomator"
+            : selectedWin?.jdwpViewRoot
+            ? `[JDWP] ${selectedWin.packageName}`
+            : selectedWin
+            ? `${selectedWin.packageName} · DDMS`
+            : "Top Activity · DDMS";
 
-          {propSerial === undefined && onlineDevices.length > 1 && (
-            <select
-              value={serial}
-              onChange={(e) => setSelectedSerial(e.target.value)}
-              className="h-7 px-2 rounded-md text-[11px] font-medium bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[130px]"
-            >
-              {onlineDevices.map((d) => (
-                <option key={d.serial} value={d.serial}>
-                  {d.model || d.serial}
-                </option>
-              ))}
-            </select>
-          )}
-
-          {/* Source Selector: DDMS App Tree vs Screen (UIAutomator) */}
-          <div
-            className="inline-flex rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800 shrink-0"
-            title="Hierarchy capture engine"
-          >
-            <button
-              type="button"
-              onClick={() => setCaptureSource("ddms")}
-              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                captureSource === "ddms"
-                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
-                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              }`}
-              title="Fast app-specific DDMS View Hierarchy (dumpsys activity)"
-            >
-              <AppWindow className="w-3 h-3" />
-              <span>DDMS App Tree</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setCaptureSource("uiautomator")}
-              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                captureSource === "uiautomator"
-                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
-                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              }`}
-              title="Full-screen accessibility hierarchy (uiautomator dump)"
-            >
-              <Smartphone className="w-3 h-3" />
-              <span>Screen (UIAutomator)</span>
-            </button>
-          </div>
-
-          {/* App / Window Dropdown when DDMS App Tree is active */}
-          {captureSource === "ddms" && (
-            <div className="flex items-center gap-1 min-w-0">
-              <select
-                value={selectedWindowKey}
-                onChange={(e) => setSelectedWindowKey(e.target.value)}
-                disabled={!serial}
-                className="h-7 px-2 rounded-md text-[11px] font-mono bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[260px]"
-                title="Target application / JDWP window for DDMS hierarchy dump"
-              >
-                <option value="top">Top Activity (Foreground)</option>
-                {activeWindows.map((w) => {
-                  const key = windowOptionKey(w);
-                  return (
-                    <option key={key} value={key}>
-                      {formatWindowOptionLabel(w)}
-                    </option>
-                  );
-                })}
-              </select>
+        return (
+          <div className="h-11 shrink-0 px-3 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex items-center justify-between gap-2">
+            {/* Left Zone (2 controls): Capture + Unified Target Picker */}
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 type="button"
-                disabled={!serial || windowsLoading}
-                onClick={() => void refreshActiveWindows()}
-                className="h-7 w-7 rounded-md bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 shrink-0"
-                title="Refresh active app & JDWP windows"
+                disabled={!serial || loading}
+                onClick={() => void handleCapture()}
+                className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer shrink-0"
               >
-                <RefreshCw
-                  className={`w-3 h-3 ${windowsLoading ? "animate-spin" : ""}`}
-                />
+                {loading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                <span>{capture ? "Refresh" : "Capture"}</span>
               </button>
-            </div>
-          )}
 
-          {/* Device Capability Pill */}
-          {capabilities && (() => {
-            const mode =
-              capabilities.isRooted || capabilities.adbdRoot
-                ? "rooted"
-                : capabilities.isDebuggableBuild
-                ? "debug"
-                : "production";
-            const pillCls =
-              mode === "rooted"
-                ? "bg-amber-500/12 border-amber-500/35 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
-                : mode === "debug"
-                ? "bg-indigo-500/12 border-indigo-500/35 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
-                : "bg-sky-500/12 border-sky-500/35 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20";
-            const pillLabel =
-              mode === "rooted"
-                ? "Rooted"
-                : mode === "debug"
-                ? "Debug Build"
-                : "Production (Unrooted)";
-            return (
-              <div className="relative shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setCapPopoverOpen((v) => !v)}
-                  className={`h-7 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${pillCls}`}
-                  title={`Build type: ${capabilities.buildType} — click for capability matrix`}
-                >
-                  <ShieldCheck className="w-3 h-3 shrink-0" />
-                  <span>{pillLabel}</span>
-                </button>
-                {capPopoverOpen && (
-                  <div className="absolute left-0 top-full mt-1.5 z-40 w-[330px] rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-3 space-y-2.5 text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        Device Build Capabilities ({capabilities.buildType || "user"})
+              <PopoverButton
+                align="left"
+                widthClass="w-[320px]"
+                disabled={!serial}
+                title="Capture engine, target window & device capabilities"
+                buttonClassName="h-7 px-2.5 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200/80 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 max-w-[210px]"
+                trigger={(open) => (
+                  <>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${capDotCls}`}
+                      title={capabilities ? capLabel : undefined}
+                    />
+                    <span className="truncate font-mono text-[10.5px]">
+                      {targetPillLabel}
+                    </span>
+                    <ChevronDown
+                      className={`w-3 h-3 text-zinc-400 shrink-0 transition-transform ${
+                        open ? "rotate-180" : ""
+                      }`}
+                    />
+                  </>
+                )}
+              >
+                {(close) => (
+                  <div className="p-2.5 space-y-3 text-[11px]">
+                    {/* Capture Engine Segmented Toggle */}
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Capture Engine
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setCapPopoverOpen(false)}
-                        className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="grid grid-cols-2 rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800">
+                        <button
+                          type="button"
+                          onClick={() => setCaptureSource("ddms")}
+                          className={`h-6 px-2 rounded text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                            captureSource === "ddms"
+                              ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                              : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                          }`}
+                        >
+                          <AppWindow className="w-3 h-3" />
+                          <span>App Tree (DDMS)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCaptureSource("uiautomator")}
+                          className={`h-6 px-2 rounded text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                            captureSource === "uiautomator"
+                              ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                              : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                          }`}
+                        >
+                          <Smartphone className="w-3 h-3" />
+                          <span>Full Screen</span>
+                        </button>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 leading-snug">
+                        {captureSource === "ddms"
+                          ? "Fast app View hierarchy via dumpsys or live JDWP ViewServer."
+                          : "Full-screen accessibility hierarchy via uiautomator dump."}
+                      </div>
                     </div>
-                    <div className="space-y-2 text-[10.5px] leading-relaxed">
-                      <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.06] p-2">
-                        <div className="font-semibold text-sky-700 dark:text-sky-300">
-                          Unrooted Production (user)
+
+                    {/* Target Window List (DDMS only) */}
+                    {captureSource === "ddms" && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                            Target Window
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!serial || windowsLoading}
+                            onClick={() => void refreshActiveWindows()}
+                            className="h-5 px-1.5 rounded text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          >
+                            <RefreshCw
+                              className={`w-2.5 h-2.5 ${
+                                windowsLoading ? "animate-spin" : ""
+                              }`}
+                            />
+                            <span>Refresh</span>
+                          </button>
                         </div>
-                        <div className="text-zinc-600 dark:text-zinc-400">
-                          Full dumpsys &amp; UIAutomator hierarchy, screenshots,
-                          bounds picking, touch injection, Snapshot archive &amp;
-                          Regression Diff.
+                        <div className="max-h-[160px] overflow-y-auto rounded-md border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200/70 dark:divide-zinc-800/70 bg-zinc-50/50 dark:bg-[#111114]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedWindowKey("top");
+                              close();
+                            }}
+                            className={`w-full px-2 py-1.5 text-left text-[10.5px] font-mono flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                              selectedWindowKey === "top"
+                                ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 font-semibold"
+                                : "text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/60"
+                            }`}
+                          >
+                            <span className="truncate">Top Activity (Foreground)</span>
+                            {selectedWindowKey === "top" && (
+                              <Check className="w-3 h-3 shrink-0" />
+                            )}
+                          </button>
+                          {activeWindows.map((w) => {
+                            const key = windowOptionKey(w);
+                            const isSel = selectedWindowKey === key;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedWindowKey(key);
+                                  close();
+                                }}
+                                className={`w-full px-2 py-1.5 text-left text-[10.5px] font-mono flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                  isSel
+                                    ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 font-semibold"
+                                    : "text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/60"
+                                }`}
+                                title={formatWindowOptionLabel(w)}
+                              >
+                                <span className="truncate">
+                                  {formatWindowOptionLabel(w)}
+                                </span>
+                                {isSel && <Check className="w-3 h-3 shrink-0" />}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
-                      <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/[0.06] p-2">
-                        <div className="font-semibold text-indigo-700 dark:text-indigo-300">
-                          Debuggable Builds (userdebug / eng / JDWP)
-                        </div>
-                        <div className="text-zinc-600 dark:text-zinc-400">
-                          Everything above plus live JDWP ViewServer: [M][L][D]
-                          profiling, isolated view bitmap capture, invalidate &amp;
-                          requestLayout.
-                        </div>
+                    )}
+
+                    {/* Device Capability Footer */}
+                    <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[10.5px] font-semibold text-zinc-800 dark:text-zinc-200">
+                          <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
+                          <span>{capabilities ? capLabel : "Detecting build…"}</span>
+                        </span>
+                        {capabilities?.buildType && (
+                          <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
+                            {capabilities.buildType}
+                          </span>
+                        )}
                       </div>
-                      <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-2">
-                        <div className="font-semibold text-amber-700 dark:text-amber-300">
-                          Rooted (su / adbd root)
+                      <div className="space-y-1 text-[10px] text-zinc-500 dark:text-zinc-400 leading-snug">
+                        <div>
+                          <span className="font-medium text-sky-600 dark:text-sky-400">Unrooted:</span>{" "}
+                          dumpsys, UIAutomator, picking, tap, Snapshots &amp; Diff.
                         </div>
-                        <div className="text-zinc-600 dark:text-zinc-400">
-                          Full system-process inspection, protected data access,
-                          and unrestricted shell/filesystem control.
+                        <div>
+                          <span className="font-medium text-indigo-600 dark:text-indigo-400">Debuggable:</span>{" "}
+                          + live JDWP [M][L][D] profiling, Display View &amp; actions.
+                        </div>
+                        <div>
+                          <span className="font-medium text-amber-600 dark:text-amber-400">Rooted:</span>{" "}
+                          + system-process inspection &amp; unrestricted shell access.
                         </div>
                       </div>
                     </div>
                   </div>
                 )}
-              </div>
-            );
-          })()}
+              </PopoverButton>
+            </div>
 
-          {capture && (
-            <span
-              className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0"
-              title={`${capture.activePackage} / ${capture.activeActivity}`}
-            >
-              {capture.nodeCount} nodes · {capture.elapsedMs}ms
-            </span>
-          )}
-        </div>
-
-        {/* Center: Workspace Mode Switcher + Context Controls */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {/* Workspace View Mode Switcher */}
-          <div className="inline-flex rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800">
-            <button
-              type="button"
-              onClick={() => setWorkspaceMode("ddms_graph")}
-              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                workspaceMode === "ddms_graph"
-                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
-                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              }`}
-              title="Classic DDMS left-to-right visual tree graph"
-            >
-              <GitFork className="w-3 h-3 rotate-90" />
-              <span>DDMS Tree Graph</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkspaceMode("screen_outline")}
-              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                workspaceMode === "screen_outline"
-                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
-                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              }`}
-              title="Interactive 3-pane Screen + Tree/Sequential Outline"
-            >
-              <LayoutPanelLeft className="w-3 h-3" />
-              <span>Screen + Outline</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setWorkspaceMode("snapshots")}
-              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                workspaceMode === "snapshots"
-                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
-                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              }`}
-              title="Saved Snapshots Library & Layout Regression Diff"
-            >
-              <GitCompareArrows className="w-3 h-3" />
-              <span>Snapshots &amp; Diff</span>
-              {snapshots.length > 0 && (
-                <span className="px-1 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 text-[9.5px] font-mono font-semibold">
-                  {snapshots.length}
-                </span>
-              )}
-            </button>
-          </div>
-
-          {workspaceMode === "ddms_graph" ? (
-            <>
+            {/* Center Zone: 3-Tab Workspace Switcher */}
+            <div className="inline-flex rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowScreenPreview((v) => !v)}
-                className={toggleBtnCls(showScreenPreview)}
-                title="Toggle compact screen preview side strip"
+                onClick={() => setWorkspaceMode("ddms_graph")}
+                className={`h-6 px-2.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                  workspaceMode === "ddms_graph"
+                    ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+                title="Interactive left-to-right DDMS View Tree Graph"
               >
-                <PanelLeft className="w-3 h-3" />
-                <span className="hidden sm:inline">Screen Preview</span>
-              </button>
-              <div className="relative w-[170px] sm:w-[200px]">
-                <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter tree nodes…"
-                  className="w-full h-7 pl-6 pr-6 rounded-md text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery("")}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
-                    title="Clear search"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-            </>
-          ) : workspaceMode === "screen_outline" ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setShowAllBounds((v) => !v)}
-                className={toggleBtnCls(showAllBounds)}
-                title="Toggle all node bounds overlay"
-              >
-                <Eye className="w-3 h-3" />
-                <span className="hidden sm:inline">All Bounds</span>
+                <GitFork className="w-3 h-3 rotate-90" />
+                <span>Tree Graph</span>
               </button>
               <button
                 type="button"
-                onClick={() => setClickableOnly((v) => !v)}
-                className={toggleBtnCls(clickableOnly)}
-                title="Filter overlay & picking to clickable nodes"
+                onClick={() => setWorkspaceMode("screen_outline")}
+                className={`h-6 px-2.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                  workspaceMode === "screen_outline"
+                    ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+                title="3-pane Screen Canvas + Hierarchy Outline + Attributes"
               >
-                <MousePointerClick className="w-3 h-3" />
-                <span className="hidden sm:inline">Clickable</span>
+                <LayoutPanelLeft className="w-3 h-3" />
+                <span>Screen &amp; Outline</span>
               </button>
               <button
                 type="button"
-                onClick={() => setLayers3D((v) => !v)}
-                className={toggleBtnCls(layers3D)}
-                title="Toggle subtle 3D layer depth perspective"
+                onClick={() => setWorkspaceMode("snapshots")}
+                className={`h-6 px-2.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                  workspaceMode === "snapshots"
+                    ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+                title="Saved Snapshots Library & Regression Diff"
               >
-                <Layers className="w-3 h-3" />
-                <span className="hidden sm:inline">3D Layers</span>
+                <GitCompareArrows className="w-3 h-3" />
+                <span>Snapshots{snapshots.length > 0 ? ` (${snapshots.length})` : ""}</span>
               </button>
+            </div>
 
-              <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
-
-              <div className="flex items-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-[#18181b] overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
-                  className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-                  title="Zoom out"
-                >
-                  <ZoomOut className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoom(1)}
-                  className="h-7 px-1.5 text-[10px] font-mono text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-                  title="Reset to Fit (100%)"
-                >
-                  {Math.round(zoom * 100)}%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
-                  className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-                  title="Zoom in"
-                >
-                  <ZoomIn className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoom(1)}
-                  className="h-7 px-1.5 border-l border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-                  title="Fit to view"
-                >
-                  <Maximize2 className="w-3 h-3" />
-                </button>
-              </div>
-            </>
-          ) : null}
-        </div>
-
-        {/* Right: Save Snapshot + Export XML / JSON */}
-        <div className="flex items-center gap-1">
-          <div className="relative">
-            <button
-              type="button"
-              disabled={!serial || savingSnapshot}
-              onClick={() => setSavePopoverOpen((v) => !v)}
-              className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-              title="Save current hierarchy + screenshot as a versioned snapshot"
-            >
-              {savingSnapshot ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
-                <Camera className="w-3 h-3" />
-              )}
-              <span>Save Snapshot</span>
-            </button>
-            {savePopoverOpen && (
-              <div className="absolute right-0 top-full mt-1.5 z-40 w-[260px] rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-2.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold">
-                    Save Device Snapshot
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSavePopoverOpen(false)}
-                    className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <input
-                  type="text"
-                  value={snapshotLabel}
-                  onChange={(e) => setSnapshotLabel(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleSaveSnapshot();
-                    } else if (e.key === "Escape") {
-                      setSavePopoverOpen(false);
-                    }
-                  }}
-                  placeholder="Optional label (e.g. Before PR #42)"
-                  autoFocus
-                  className="w-full h-7 px-2 rounded-md text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                />
-                <div className="flex items-center justify-between gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSavePopoverOpen(false);
-                      setWorkspaceMode("snapshots");
-                    }}
-                    className="h-7 px-2 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                  >
-                    Open Library
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingSnapshot}
-                    onClick={() => void handleSaveSnapshot()}
-                    className="h-7 px-3 rounded-md text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                  >
-                    {savingSnapshot && (
+            {/* Right Zone (2 controls): Save Snapshot + Overflow Menu */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <PopoverButton
+                align="right"
+                widthClass="w-[260px]"
+                disabled={!serial || savingSnapshot}
+                title="Save current hierarchy + screenshot as a versioned snapshot"
+                buttonClassName="h-7 px-2.5 rounded-md text-[11px] font-medium bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
+                trigger={() => (
+                  <>
+                    {savingSnapshot ? (
                       <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Camera className="w-3 h-3" />
                     )}
-                    <span>{capture ? "Save Current" : "Capture & Save"}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            disabled={!capture}
-            onClick={() => void handleExport("xml")}
-            className="h-7 px-2 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-            title="Export UI hierarchy as XML"
-          >
-            <Code2 className="w-3 h-3" />
-            <span>XML</span>
-          </button>
-          <button
-            type="button"
-            disabled={!capture}
-            onClick={() => void handleExport("json")}
-            className="h-7 px-2 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-            title="Export UI hierarchy as JSON"
-          >
-            <FileJson className="w-3 h-3" />
-            <span>JSON</span>
-          </button>
-        </div>
-      </div>
+                    <span>Save Snapshot</span>
+                  </>
+                )}
+              >
+                {(close) => (
+                  <div className="p-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold">
+                        Save Device Snapshot
+                      </span>
+                      <button
+                        type="button"
+                        onClick={close}
+                        className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={snapshotLabel}
+                      onChange={(e) => setSnapshotLabel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveSnapshot(undefined, close);
+                        }
+                      }}
+                      placeholder="Optional label (e.g. Before PR #42)"
+                      autoFocus
+                      className="w-full h-7 px-2 rounded-md text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          close();
+                          setWorkspaceMode("snapshots");
+                        }}
+                        className="h-7 px-2 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        Open Library
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSnapshot}
+                        onClick={() => void handleSaveSnapshot(undefined, close)}
+                        className="h-7 px-3 rounded-md text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                      >
+                        {savingSnapshot && (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        )}
+                        <span>{capture ? "Save Current" : "Capture & Save"}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </PopoverButton>
 
-      {/* Inline Unrooted Production Mode Info Pill when DDMS has no JDWP windows */}
-      {workspaceMode !== "snapshots" &&
-        captureSource === "ddms" &&
-        serial &&
-        !windowsLoading &&
-        !activeWindows.some((w) => Boolean(w.jdwpViewRoot)) && (
-          <div className="shrink-0 px-3 py-1 border-b border-zinc-200 dark:border-zinc-800 bg-sky-500/[0.06] flex items-center gap-1.5 text-[10.5px] text-sky-700 dark:text-sky-300">
-            <Info className="w-3 h-3 shrink-0" />
-            <span className="truncate">
-              Unrooted production mode (dumpsys) — live [M][L][D] profiling
-              activates automatically on debuggable builds
-            </span>
+              <PopoverButton
+                align="right"
+                widthClass="w-56"
+                title="Export & capture details"
+                buttonClassName="h-7 w-7 rounded-md bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center justify-center transition-colors cursor-pointer"
+                trigger={() => <MoreHorizontal className="w-3.5 h-3.5" />}
+              >
+                {(close) => (
+                  <div className="p-1.5 text-[11px] space-y-1">
+                    <button
+                      type="button"
+                      disabled={!capture}
+                      onClick={() => {
+                        close();
+                        void handleExport("xml");
+                      }}
+                      className="w-full px-2 py-1.5 rounded text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-2 cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5 text-zinc-400" />
+                      <span>Export XML</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!capture}
+                      onClick={() => {
+                        close();
+                        void handleExport("json");
+                      }}
+                      className="w-full px-2 py-1.5 rounded text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-2 cursor-pointer"
+                    >
+                      <FileJson className="w-3.5 h-3.5 text-zinc-400" />
+                      <span>Export JSON</span>
+                    </button>
+                    {capture && (
+                      <>
+                        <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+                        <div
+                          className="px-2 py-1 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 break-all"
+                          title={`${capture.activePackage} / ${capture.activeActivity}`}
+                        >
+                          {capture.nodeCount} nodes · {capture.elapsedMs}ms
+                          {capture.activePackage ? ` · ${capture.activePackage}` : ""}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </PopoverButton>
+            </div>
           </div>
-        )}
+        );
+      })()}
 
       {/* Workspace: Snapshots & Diff OR DDMS Tree Graph OR 3-Pane Screen + Outline */}
       {workspaceMode === "snapshots" ? (
@@ -1949,6 +2102,9 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                 hoveredId={hoveredId}
                 expandedIds={expandedIds}
                 searchQuery={searchQuery}
+                onSearchChange={setSearchQuery}
+                showScreenPreview={showScreenPreview}
+                onToggleScreenPreview={() => setShowScreenPreview((v) => !v)}
                 onSelect={selectNodeAndReveal}
                 onHover={setHoveredId}
                 onToggleExpand={toggleExpand}
@@ -2182,10 +2338,69 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
             </div>
           )}
 
-          {/* Shift+Click Hint Pill */}
+          {/* Contextual Floating Controls Pill (Bottom-Center) */}
           {capture && (
-            <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-white/85 dark:bg-[#111114]/85 backdrop-blur border border-zinc-200 dark:border-zinc-800 text-[10px] text-zinc-500 pointer-events-none">
-              Click: select · Shift+Click: cycle layers
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-white/92 dark:bg-[#111114]/92 backdrop-blur border border-zinc-200 dark:border-zinc-800 shadow-md">
+              <button
+                type="button"
+                onClick={() => setShowAllBounds((v) => !v)}
+                className={floatingToggleCls(showAllBounds)}
+                title="Toggle all node bounds overlay"
+              >
+                <Eye className="w-3 h-3" />
+                <span className="hidden sm:inline">All Bounds</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setClickableOnly((v) => !v)}
+                className={floatingToggleCls(clickableOnly)}
+                title="Filter overlay & picking to clickable nodes"
+              >
+                <MousePointerClick className="w-3 h-3" />
+                <span className="hidden sm:inline">Clickable</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayers3D((v) => !v)}
+                className={floatingToggleCls(layers3D)}
+                title="Toggle subtle 3D layer depth perspective"
+              >
+                <Layers className="w-3 h-3" />
+                <span className="hidden sm:inline">3D Layers</span>
+              </button>
+
+              <div className="w-px h-3.5 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
+
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))
+                  }
+                  className="h-6 w-6 rounded flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Zoom out"
+                >
+                  <ZoomOut className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(1)}
+                  className="h-6 px-1.5 rounded text-[10px] font-mono tabular-nums text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Reset zoom to 100% (Fit)"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))
+                  }
+                  className="h-6 w-6 rounded flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Zoom in"
+                >
+                  <ZoomIn className="w-3 h-3" />
+                </button>
+              </div>
             </div>
           )}
         </div>

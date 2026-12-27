@@ -7,10 +7,8 @@ import {
   ExternalLink,
   Layers,
   Loader2,
-  Minus,
-  Move,
-  Pencil,
-  Plus,
+  MoreHorizontal,
+  PanelLeft,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -18,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { PopoverButton } from "./ui/DockPrimitives";
 import type {
   LayoutBounds,
   LayoutCaptureResponse,
@@ -86,32 +85,6 @@ function formatUtcTimestamp(iso: string): string {
   )} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(
     d.getUTCSeconds()
   )} UTC`;
-}
-
-function formatSourceBadge(source: string): { label: string; cls: string } {
-  const s = (source || "").toLowerCase();
-  if (s.includes("jdwp")) {
-    return {
-      label: "JDWP",
-      cls: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30",
-    };
-  }
-  if (s.includes("dumpsys") || s === "ddms") {
-    return {
-      label: "dumpsys",
-      cls: "bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30",
-    };
-  }
-  if (s.includes("uiautomator")) {
-    return {
-      label: "UIAutomator",
-      cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30",
-    };
-  }
-  return {
-    label: source || "unknown",
-    cls: "bg-zinc-500/15 text-zinc-600 dark:text-zinc-400 border-zinc-500/30",
-  };
 }
 
 function buildNodeKeyMap(root: LayoutNode): Map<string, LayoutNode> {
@@ -378,6 +351,7 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
   onDeleteSnapshot,
   onExportSnapshot,
 }) => {
+  const [libraryOpen, setLibraryOpen] = useState(true);
   const [libraryFilter, setLibraryFilter] = useState("");
   const [refreshing, setRefreshing] = useState(false);
 
@@ -586,7 +560,8 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
 
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden bg-zinc-50 dark:bg-[#09090b]">
-      {/* Left Column: Snapshot Library (290px) */}
+      {/* Left Column: Collapsible Snapshot Library (290px) */}
+      {libraryOpen && (
       <div className="w-[290px] shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex flex-col min-h-0">
         {/* Library Header */}
         <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2">
@@ -715,7 +690,6 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
             filteredSnapshots.map((meta) => {
               const isA = slotAId === meta.id;
               const isB = slotBId === meta.id;
-              const badge = formatSourceBadge(meta.source);
               const displayTitle =
                 meta.label || shortPackageName(meta.activePackage);
 
@@ -728,7 +702,7 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
                       : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-[#151519] hover:border-zinc-300 dark:hover:border-zinc-700"
                   }`}
                 >
-                  {/* Title + Source + A/B tags */}
+                  {/* Title + Timestamp + A/B pills + Overflow Menu */}
                   <div className="flex items-start justify-between gap-1.5">
                     <div className="min-w-0">
                       <div
@@ -742,97 +716,85 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      {isA && (
-                        <span className="px-1.5 py-0.5 rounded bg-indigo-500 text-white text-[9.5px] font-bold">
-                          A
-                        </span>
-                      )}
-                      {isB && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-white text-[9.5px] font-bold">
-                          B
-                        </span>
-                      )}
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono font-medium ${badge.cls}`}
+                      <button
+                        type="button"
+                        onClick={() => handleSetA(meta.id)}
+                        className={`h-5 px-1.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer ${
+                          isA
+                            ? "bg-indigo-500 text-white border-indigo-500"
+                            : "bg-white dark:bg-[#18181b] hover:bg-indigo-500/15 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300"
+                        }`}
+                        title="Set as Baseline (A)"
                       >
-                        {badge.label}
-                      </span>
+                        A
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSetB(meta.id)}
+                        className={`h-5 px-1.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer ${
+                          isB
+                            ? "bg-emerald-500 text-white border-emerald-500"
+                            : "bg-white dark:bg-[#18181b] hover:bg-emerald-500/15 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300"
+                        }`}
+                        title="Set as Target (B)"
+                      >
+                        B
+                      </button>
+                      <PopoverButton
+                        align="right"
+                        widthClass="w-40"
+                        title="Snapshot actions"
+                        buttonClassName="h-5 w-5 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 text-zinc-500 dark:text-zinc-400 flex items-center justify-center cursor-pointer"
+                        trigger={() => <MoreHorizontal className="w-3.5 h-3.5" />}
+                      >
+                        {(close) => (
+                          <div className="p-1 text-[11px] space-y-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                close();
+                                void onOpenSnapshot(meta);
+                              }}
+                              className="w-full px-2 py-1.5 rounded text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2 cursor-pointer"
+                            >
+                              <ExternalLink className="w-3 h-3 text-zinc-400" />
+                              <span>Open in Inspector</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                close();
+                                void onExportSnapshot(meta);
+                              }}
+                              className="w-full px-2 py-1.5 rounded text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-2 cursor-pointer"
+                            >
+                              <Archive className="w-3 h-3 text-zinc-400" />
+                              <span>Export .ZIP</span>
+                            </button>
+                            <div className="my-0.5 border-t border-zinc-200 dark:border-zinc-800" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                close();
+                                void onDeleteSnapshot(meta.id);
+                              }}
+                              className="w-full px-2 py-1.5 rounded text-left text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-2 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete</span>
+                            </button>
+                          </div>
+                        )}
+                      </PopoverButton>
                     </div>
                   </div>
 
-                  {/* Device + Android/API + Build + Nodes */}
-                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400 space-y-0.5">
-                    <div className="truncate" title={meta.buildDisplay}>
-                      <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                        {meta.deviceModel || meta.serial}
-                      </span>
-                      {" · Android "}
-                      {meta.androidVersion || "?"}
-                      {meta.apiLevel ? ` (API ${meta.apiLevel})` : ""}
-                    </div>
-                    <div className="flex items-center justify-between gap-2 font-mono text-[9.5px] text-zinc-400">
-                      <span className="truncate" title={meta.buildDisplay}>
-                        {meta.buildDisplay || meta.buildType || "—"}
-                      </span>
-                      <span className="shrink-0">
-                        {meta.nodeCount} nodes
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Quick Action Buttons */}
-                  <div className="flex items-center gap-1 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => handleSetA(meta.id)}
-                      className={`h-6 px-1.5 rounded text-[10px] font-medium border transition-colors cursor-pointer ${
-                        isA
-                          ? "bg-indigo-500 text-white border-indigo-500"
-                          : "bg-white dark:bg-[#18181b] hover:bg-indigo-500/15 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300"
-                      }`}
-                      title="Set A (Baseline)"
-                    >
-                      Set A
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSetB(meta.id)}
-                      className={`h-6 px-1.5 rounded text-[10px] font-medium border transition-colors cursor-pointer ${
-                        isB
-                          ? "bg-emerald-500 text-white border-emerald-500"
-                          : "bg-white dark:bg-[#18181b] hover:bg-emerald-500/15 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300"
-                      }`}
-                      title="Set B (Target)"
-                    >
-                      Set B
-                    </button>
-
-                    <div className="flex-1" />
-
-                    <button
-                      type="button"
-                      onClick={() => void onOpenSnapshot(meta)}
-                      className="h-6 w-6 rounded bg-white dark:bg-[#18181b] hover:bg-zinc-200/70 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center justify-center cursor-pointer"
-                      title="Open in Inspector"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onExportSnapshot(meta)}
-                      className="h-6 w-6 rounded bg-white dark:bg-[#18181b] hover:bg-zinc-200/70 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center justify-center cursor-pointer"
-                      title="Export .ZIP bundle"
-                    >
-                      <Archive className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onDeleteSnapshot(meta.id)}
-                      className="h-6 w-6 rounded bg-white dark:bg-[#18181b] hover:bg-rose-500/15 hover:text-rose-500 hover:border-rose-500/30 border border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 flex items-center justify-center cursor-pointer"
-                      title="Delete snapshot"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
+                  {/* Single Muted Metadata Line */}
+                  <div
+                    className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate"
+                    title={`${meta.deviceModel || meta.serial} · Android ${meta.androidVersion || "?"} · ${meta.buildDisplay || meta.source}`}
+                  >
+                    {meta.deviceModel || meta.serial} · Android {meta.androidVersion || "?"} · {meta.nodeCount} nodes
                   </div>
                 </div>
               );
@@ -840,6 +802,7 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* Right Workspace: Regression Diff Viewer */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
@@ -888,6 +851,16 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
 
               {/* Quick 1-click compare helpers */}
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {!libraryOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setLibraryOpen(true)}
+                    className="h-7 px-3 rounded-md text-xs font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <PanelLeft className="w-3.5 h-3.5" />
+                    <span>Show Snapshot Library</span>
+                  </button>
+                )}
                 {sortedSnapshots.length >= 1 && currentCapture && (
                   <button
                     type="button"
@@ -923,8 +896,21 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
           <>
             {/* Diff Header Bar */}
             <div className="shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-2">
-              {/* A vs B Pill */}
+              {/* Collapsible Library Toggle + A vs B Pill */}
               <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setLibraryOpen((v) => !v)}
+                  className={`h-6 w-6 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                    libraryOpen
+                      ? "bg-indigo-500/12 border-indigo-500/35 text-indigo-600 dark:text-indigo-400"
+                      : "bg-zinc-100 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                  title={libraryOpen ? "Collapse Snapshot Library" : "Expand Snapshot Library"}
+                >
+                  <PanelLeft className="w-3.5 h-3.5" />
+                </button>
+                <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 mx-0.5 shrink-0" />
                 <span className="px-1.5 py-0.5 rounded bg-indigo-500 text-white text-[10px] font-bold shrink-0">
                   A
                 </span>
@@ -1006,23 +992,6 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
                       className="w-24 accent-indigo-500 cursor-pointer"
                     />
                     <span className="w-8 text-right">{onionOpacity}%</span>
-                  </div>
-                )}
-
-                {compareMode === "split" && (
-                  <div className="flex items-center gap-1.5 text-[10.5px] font-mono text-zinc-500">
-                    <span>Split</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={Math.round(splitPercent)}
-                      onChange={(e) => setSplitPercent(Number(e.target.value))}
-                      className="w-20 accent-indigo-500 cursor-pointer"
-                    />
-                    <span className="w-8 text-right">
-                      {Math.round(splitPercent)}%
-                    </span>
                   </div>
                 )}
               </div>
@@ -1167,80 +1136,85 @@ export const SnapshotDiffView: React.FC<SnapshotDiffViewProps> = ({
 
               {/* Structural Hierarchy Diff Panel */}
               <div className="w-full lg:w-[370px] shrink-0 flex flex-col min-h-0 bg-white dark:bg-[#111114]">
-                {/* KPI Filter Pills */}
+                {/* Compact Horizontal Filter Bar */}
                 <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold">
-                      Structural Hierarchy Diff
+                      Structural Diff
                     </span>
-                    <span className="text-[10px] font-mono text-zinc-400">
-                      {diffEntries.length} total changes
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {selectedDiffId && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDiffId(null)}
+                          className="h-5 px-1.5 rounded bg-indigo-500/12 border border-indigo-500/30 text-[10px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/20 flex items-center gap-0.5 cursor-pointer"
+                          title="Clear selected diff highlight"
+                        >
+                          <span>Clear</span>
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                      <span className="text-[10px] font-mono text-zinc-400">
+                        {diffEntries.length} changes
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setKindFilter("all")}
+                      className={`h-6 px-2 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer ${
+                        kindFilter === "all"
+                          ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100"
+                          : "bg-zinc-100 dark:bg-[#18181b] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      All {diffEntries.length}
+                    </button>
                     <button
                       type="button"
                       onClick={() => toggleKindFilter("added")}
-                      className={`h-7 px-2 rounded-md border text-[10.5px] font-mono font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                      className={`h-6 px-1.5 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer ${
                         kindFilter === "added"
-                          ? "bg-emerald-500 text-white border-emerald-500"
-                          : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25 hover:bg-emerald-500/20"
+                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/45"
+                          : "bg-zinc-100 dark:bg-[#18181b] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:text-emerald-600 dark:hover:text-emerald-400"
                       }`}
                     >
-                      <span className="flex items-center gap-1">
-                        <Plus className="w-3 h-3" />
-                        Added
-                      </span>
-                      <span>+{diffCounts.added}</span>
+                      +Add {diffCounts.added}
                     </button>
-
                     <button
                       type="button"
                       onClick={() => toggleKindFilter("removed")}
-                      className={`h-7 px-2 rounded-md border text-[10.5px] font-mono font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                      className={`h-6 px-1.5 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer ${
                         kindFilter === "removed"
-                          ? "bg-rose-500 text-white border-rose-500"
-                          : "bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/25 hover:bg-rose-500/20"
+                          ? "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/45"
+                          : "bg-zinc-100 dark:bg-[#18181b] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:text-rose-600 dark:hover:text-rose-400"
                       }`}
                     >
-                      <span className="flex items-center gap-1">
-                        <Minus className="w-3 h-3" />
-                        Removed
-                      </span>
-                      <span>-{diffCounts.removed}</span>
+                      -Rem {diffCounts.removed}
                     </button>
-
                     <button
                       type="button"
                       onClick={() => toggleKindFilter("moved")}
-                      className={`h-7 px-2 rounded-md border text-[10.5px] font-mono font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                      className={`h-6 px-1.5 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer ${
                         kindFilter === "moved"
-                          ? "bg-amber-500 text-white border-amber-500"
-                          : "bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/25 hover:bg-amber-500/20"
+                          ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/45"
+                          : "bg-zinc-100 dark:bg-[#18181b] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:text-amber-600 dark:hover:text-amber-400"
                       }`}
                     >
-                      <span className="flex items-center gap-1">
-                        <Move className="w-3 h-3" />
-                        Moved/Resized
-                      </span>
-                      <span>~{diffCounts.moved}</span>
+                      ~Mov {diffCounts.moved}
                     </button>
-
                     <button
                       type="button"
                       onClick={() => toggleKindFilter("changed")}
-                      className={`h-7 px-2 rounded-md border text-[10.5px] font-mono font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                      className={`h-6 px-1.5 rounded-md border text-[10px] font-mono font-medium transition-colors cursor-pointer ${
                         kindFilter === "changed"
-                          ? "bg-violet-500 text-white border-violet-500"
-                          : "bg-violet-500/10 text-violet-700 dark:text-violet-400 border-violet-500/25 hover:bg-violet-500/20"
+                          ? "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/45"
+                          : "bg-zinc-100 dark:bg-[#18181b] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:text-violet-600 dark:hover:text-violet-400"
                       }`}
                     >
-                      <span className="flex items-center gap-1">
-                        <Pencil className="w-3 h-3" />
-                        Text/State
-                      </span>
-                      <span>✎{diffCounts.changed}</span>
+                      ✎Chg {diffCounts.changed}
                     </button>
                   </div>
 

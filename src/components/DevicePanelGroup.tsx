@@ -90,13 +90,20 @@ export const DevicePanelGroup: React.FC = () => {
   return (
     <div className="flex-1 min-w-0 h-full flex divide-x divide-zinc-200 dark:divide-zinc-800/90 overflow-hidden">
       {panels.map((panel) => (
-        <DevicePanel key={panel.id} panel={panel} />
+        <DevicePanel
+          key={panel.id}
+          panel={panel}
+          panelCount={panels.length}
+        />
       ))}
     </div>
   );
 };
 
-const DevicePanel: React.FC<{ panel: PanelState }> = ({ panel }) => {
+const DevicePanel: React.FC<{ panel: PanelState; panelCount: number }> = ({
+  panel,
+  panelCount,
+}) => {
   const devices = useExplorerStore((s) => s.devices);
   const activePanelId = useExplorerStore((s) => s.activePanelId);
   const setActivePanel = useExplorerStore((s) => s.setActivePanel);
@@ -137,13 +144,14 @@ const DevicePanel: React.FC<{ panel: PanelState }> = ({ panel }) => {
           : "opacity-95"
       }`}
     >
-      {/* Panel Header */}
-      <div className="h-9 shrink-0 flex items-center justify-between gap-2 px-2.5 bg-zinc-50 dark:bg-[#111114] border-b border-zinc-200 dark:border-zinc-800/90 select-none">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Unified Panel Header + Tab Bar (h-9, 36px) */}
+      <div className="group/panelbar h-9 shrink-0 flex items-center gap-1.5 px-2 bg-zinc-50 dark:bg-[#111114] border-b border-zinc-200 dark:border-zinc-800/90 select-none">
+        {/* Left: Sidebar toggle, compact device chip & Root toggle */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => toggleSidebar(panel.id)}
-            className="p-1 rounded text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+            className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
             title={panel.sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
           >
             {panel.sidebarOpen ? (
@@ -153,109 +161,109 @@ const DevicePanel: React.FC<{ panel: PanelState }> = ({ panel }) => {
             )}
           </button>
 
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              isOnline
-                ? "bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)]"
-                : "bg-rose-500"
-            }`}
-            title={isOnline ? "Connected" : device?.state || "Disconnected"}
-          />
+          <div
+            className="h-6 px-2 rounded-md bg-zinc-200/55 dark:bg-zinc-800/70 border border-zinc-200/80 dark:border-zinc-700/60 flex items-center gap-1.5 max-w-[148px]"
+            title={`${device?.model || device?.device || panel.serial} (${panel.serial}) — ${isOnline ? "Connected" : device?.state || "Disconnected"}`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                isOnline
+                  ? "bg-emerald-500 shadow-[0_0_5px_rgba(16,185,129,0.6)]"
+                  : "bg-rose-500"
+              }`}
+            />
+            <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-100 truncate">
+              {device?.model || device?.device || panel.serial}
+            </span>
+          </div>
 
-          <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-            {device?.model || device?.device || panel.serial}
-          </span>
-          <span className="text-[11px] font-mono text-zinc-400 dark:text-zinc-500 truncate hidden md:inline">
-            {panel.serial}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => void toggleRoot(panel.id)}
-            className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+            className={`h-6 rounded-md text-[11px] font-medium flex items-center justify-center gap-1 transition-colors cursor-pointer ${
               panel.useRoot
-                ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 ring-1 ring-inset ring-amber-500/35"
-                : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                ? "px-1.5 bg-amber-500/15 text-amber-600 dark:text-amber-400 ring-1 ring-inset ring-amber-500/35"
+                : "w-6 text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
             }`}
-            title="Toggle Root (adb root / su)"
+            title={
+              panel.useRoot
+                ? "Root mode active (click to disable)"
+                : "Enable Root mode (adb root / su)"
+            }
           >
-            <Shield className="w-3 h-3" />
-            <span>Root</span>
+            <Shield className="w-3 h-3 shrink-0" />
+            {panel.useRoot && <span>Root</span>}
           </button>
+        </div>
 
+        <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 shrink-0" />
+
+        {/* Center: Folder Tabs + single + New Tab button */}
+        <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto">
+          {panel.tabs.map((tab) => {
+            const selected = tab.id === panel.activeTabId;
+            const label = middleElide(
+              tab.path === "/" ? "/" : baseNamePosix(tab.path),
+              22
+            );
+            return (
+              <div
+                key={tab.id}
+                onClick={() => setActiveTab(panel.id, tab.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    tabId: tab.id,
+                    path: tab.path,
+                  });
+                }}
+                title={tab.path}
+                className={`group h-6 px-2 rounded-md flex items-center gap-1.5 text-xs shrink-0 max-w-[170px] cursor-pointer transition-colors ${
+                  selected
+                    ? "bg-white dark:bg-[#18181b] text-zinc-900 dark:text-zinc-100 shadow-xs ring-1 ring-zinc-200 dark:ring-zinc-700/80"
+                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
+                }`}
+              >
+                <Folder className="w-3 h-3 text-amber-500 fill-amber-500/15 shrink-0" />
+                <span className="truncate">{label}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(panel.id, tab.id);
+                  }}
+                  className="p-0.5 rounded opacity-50 group-hover:opacity-100 hover:bg-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
+                  title="Close tab"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            );
+          })}
           <button
             type="button"
             onClick={() => addTab(panel.id)}
-            className="p-1 rounded text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
-            title="New tab"
+            className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 shrink-0 cursor-pointer transition-colors"
+            title="New tab (Ctrl+T)"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
-
-          <button
-            type="button"
-            onClick={() => closePanel(panel.id)}
-            className="p-1 rounded text-zinc-500 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-            title="Close panel"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
         </div>
-      </div>
 
-      {/* Tab Bar */}
-      <div className="h-8 shrink-0 flex items-center gap-1 px-2 bg-zinc-100/70 dark:bg-[#0d0d10] border-b border-zinc-200 dark:border-zinc-800/80 overflow-x-auto select-none">
-        {panel.tabs.map((tab) => {
-          const selected = tab.id === panel.activeTabId;
-          const label = middleElide(
-            tab.path === "/" ? "/" : baseNamePosix(tab.path),
-            22
-          );
-          return (
-            <div
-              key={tab.id}
-              onClick={() => setActiveTab(panel.id, tab.id)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setTabMenu({
-                  x: e.clientX,
-                  y: e.clientY,
-                  tabId: tab.id,
-                  path: tab.path,
-                });
-              }}
-              title={tab.path}
-              className={`group h-6 px-2 rounded-md flex items-center gap-1.5 text-xs shrink-0 max-w-[180px] cursor-pointer transition-colors ${
-                selected
-                  ? "bg-white dark:bg-[#18181b] text-zinc-900 dark:text-zinc-100 shadow-xs ring-1 ring-zinc-200 dark:ring-zinc-700/80"
-                  : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
-              }`}
-            >
-              <Folder className="w-3 h-3 text-indigo-500 shrink-0" />
-              <span className="truncate">{label}</span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(panel.id, tab.id);
-                }}
-                className="p-0.5 rounded opacity-60 group-hover:opacity-100 hover:bg-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
-                title="Close tab"
-              >
-                <X className="w-2.5 h-2.5" />
-              </button>
-            </div>
-          );
-        })}
+        {/* Right: Close Panel */}
         <button
           type="button"
-          onClick={() => addTab(panel.id)}
-          className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 shrink-0 cursor-pointer"
-          title="New tab"
+          onClick={() => closePanel(panel.id)}
+          className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+            panelCount > 1
+              ? "text-zinc-500 hover:text-rose-500 hover:bg-rose-500/10"
+              : "text-zinc-400 opacity-35 hover:opacity-100 group-hover/panelbar:opacity-80 hover:text-rose-500 hover:bg-rose-500/10"
+          }`}
+          title="Close panel"
         >
-          <Plus className="w-3.5 h-3.5" />
+          <X className="w-3.5 h-3.5" />
         </button>
       </div>
 
@@ -516,7 +524,7 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
     menu?.scope === "common" ? bookmarks.common.folders : deviceScope.folders;
 
   return (
-    <aside className="w-[220px] shrink-0 h-full overflow-y-auto bg-zinc-50/80 dark:bg-[#111114] border-r border-zinc-200 dark:border-zinc-800/90 p-2 space-y-4 select-none">
+    <aside className="w-52 shrink-0 h-full overflow-y-auto bg-zinc-50/80 dark:bg-[#111114] border-r border-zinc-200 dark:border-zinc-800/90 p-2 space-y-4 select-none">
       {/* Quick Access */}
       <div>
         <div className="px-2 mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
@@ -547,6 +555,7 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
 
       {/* Device Favorites */}
       <div
+        className="group/section"
         onContextMenu={(e) => {
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY, scope: "device", kind: "section" });
@@ -556,14 +565,14 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
           <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
             Device Favorites
           </span>
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5 opacity-0 group-hover/section:opacity-100 focus-within:opacity-100 transition-opacity">
             <button
               type="button"
               onClick={() => handleNewFolder("device", null)}
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
               title="New favorite folder"
             >
-              <FolderPlus className="w-3 h-3" />
+              <FolderPlus className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
@@ -579,10 +588,10 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
                   initialFolderId: null,
                 })
               }
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
               title="Bookmark current folder"
             >
-              <Plus className="w-3 h-3" />
+              <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -599,6 +608,7 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
 
       {/* Common Favorites */}
       <div
+        className="group/section"
         onContextMenu={(e) => {
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY, scope: "common", kind: "section" });
@@ -608,14 +618,14 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
           <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
             Common Favorites
           </span>
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5 opacity-0 group-hover/section:opacity-100 focus-within:opacity-100 transition-opacity">
             <button
               type="button"
               onClick={() => handleNewFolder("common", null)}
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
               title="New common folder"
             >
-              <FolderPlus className="w-3 h-3" />
+              <FolderPlus className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
@@ -631,10 +641,10 @@ const PanelSidebar: React.FC<{ panel: PanelState }> = ({ panel }) => {
                   initialFolderId: null,
                 })
               }
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
               title="Add current folder to Common"
             >
-              <Plus className="w-3 h-3" />
+              <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>

@@ -258,7 +258,7 @@ export const App: React.FC = () => {
 
       {/* Toast Stack */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 max-w-sm">
+        <div className="fixed bottom-8 left-14 z-50 flex flex-col gap-2 max-w-sm">
           {toasts.map((t) => (
             <div
               key={t.id}

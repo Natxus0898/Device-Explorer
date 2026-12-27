@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   ChevronRight,
   Clipboard,
   Copy,
@@ -12,6 +14,7 @@ import {
   Edit3,
   ExternalLink,
   Eye,
+  EyeOff,
   File,
   FileArchive,
   FileAudio,
@@ -28,6 +31,7 @@ import {
   Loader2,
   Package,
   Pencil,
+  Plus,
   RefreshCw,
   Scissors,
   Search,
@@ -136,21 +140,25 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
   const transferCrossDevice = useExplorerStore((s) => s.transferCrossDevice);
   const pickAndUploadFiles = useExplorerStore((s) => s.pickAndUploadFiles);
   const pickAndUploadFolder = useExplorerStore((s) => s.pickAndUploadFolder);
+  const startUploadFlow = useExplorerStore((s) => s.startUploadFlow);
   const downloadSelection = useExplorerStore((s) => s.downloadSelection);
   const openFileOnHost = useExplorerStore((s) => s.openFileOnHost);
   const openPreview = useExplorerStore((s) => s.openPreview);
   const openBookmarkModal = useExplorerStore((s) => s.openBookmarkModal);
   const openChmodModal = useExplorerStore((s) => s.openChmodModal);
   const addToast = useExplorerStore((s) => s.addToast);
+  const updateSettings = useExplorerStore((s) => s.updateSettings);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
+  const newMenuRef = useRef<HTMLDivElement>(null);
 
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState(tab.path);
   const [pathSuggestion, setPathSuggestion] = useState("");
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [crumbMenu, setCrumbMenu] = useState<{
     x: number;
     y: number;
@@ -239,6 +247,30 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
   }, [contextMenu, crumbMenu]);
+
+  useEffect(() => {
+    if (!newMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (newMenuRef.current && !newMenuRef.current.contains(e.target as Node)) {
+        setNewMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [newMenuOpen]);
+
+  const handleUploadClick = async () => {
+    try {
+      const picked = await open({ multiple: true });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      if (paths.length > 0) {
+        void startUploadFlow(panel.id, tab.id, paths);
+      }
+    } catch (err) {
+      addToast("error", `Failed to pick files: ${String(err)}`);
+    }
+  };
 
   const visibleEntries = useMemo(() => {
     const q = tab.filter.trim().toLowerCase();
@@ -389,9 +421,16 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
   const menuW = 228;
   const menuH = 490;
 
+  const tableGrid =
+    "grid grid-cols-[minmax(140px,1fr)_80px_112px] @[420px]:grid-cols-[minmax(160px,1fr)_68px_82px_116px] @[520px]:grid-cols-[minmax(180px,1fr)_72px_86px_96px_124px]";
+  const previewableFile =
+    selectedItems.length === 1 && !selectedItems[0].isDir
+      ? selectedItems[0]
+      : null;
+
   return (
     <div
-      className="flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-[#09090b] overflow-hidden"
+      className="@container flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-[#09090b] overflow-hidden"
       onDragOver={(e) => {
         if (currentDragPayload) e.preventDefault();
       }}
@@ -401,14 +440,14 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
         }
       }}
     >
-      {/* Toolbar Row */}
-      <div className="h-10 shrink-0 flex items-center gap-1.5 px-2.5 border-b border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#0e0e11] select-none">
+      {/* Toolbar Row (h-9, 36px) */}
+      <div className="h-9 shrink-0 flex items-center gap-1.5 px-2 border-b border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#0e0e11] select-none">
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             disabled={tab.historyIndex <= 0}
             onClick={() => goBack(panel.id, tab.id)}
-            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 cursor-pointer"
+            className="w-7 h-7 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 cursor-pointer transition-colors"
             title="Back (Alt+Left)"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
@@ -417,7 +456,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
             type="button"
             disabled={tab.historyIndex >= tab.history.length - 1}
             onClick={() => goForward(panel.id, tab.id)}
-            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 cursor-pointer"
+            className="w-7 h-7 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 cursor-pointer transition-colors"
             title="Forward (Alt+Right)"
           >
             <ArrowRight className="w-3.5 h-3.5" />
@@ -426,7 +465,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
             type="button"
             disabled={tab.path === "/"}
             onClick={() => goUp(panel.id, tab.id)}
-            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 cursor-pointer"
+            className="w-7 h-7 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 cursor-pointer transition-colors"
             title="Up (Alt+Up)"
           >
             <ArrowUp className="w-3.5 h-3.5" />
@@ -434,7 +473,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
           <button
             type="button"
             onClick={() => void refreshTab(panel.id, tab.id, true)}
-            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+            className="w-7 h-7 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
             title="Refresh (F5)"
           >
             <RefreshCw
@@ -443,10 +482,22 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
           </button>
         </div>
 
-        {/* Breadcrumbs / Editable PathInput */}
-        <div className="flex-1 min-w-0 h-7 rounded-md bg-zinc-100/90 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 flex items-center px-2 overflow-hidden">
+        {/* Breadcrumbs / Editable PathInput (click empty space to edit) */}
+        <div
+          onClick={() => {
+            if (!editingPath) {
+              setPathDraft(tab.path);
+              setEditingPath(true);
+            }
+          }}
+          title={editingPath ? undefined : "Click empty space to edit path (Ctrl+L)"}
+          className="flex-1 min-w-0 h-7 rounded-md bg-zinc-100/90 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 focus-within:border-indigo-500/60 flex items-center px-2 overflow-hidden cursor-text transition-colors"
+        >
           {editingPath ? (
-            <div className="relative flex-1 flex items-center min-w-0">
+            <div
+              className="relative flex-1 flex items-center min-w-0"
+              onClick={(e) => e.stopPropagation()}
+            >
               {pathSuggestion &&
                 pathSuggestion.toLowerCase().startsWith(pathDraft.toLowerCase()) && (
                   <div className="pointer-events-none absolute inset-0 flex items-center font-mono text-xs text-zinc-400/60 truncate">
@@ -488,13 +539,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
               />
             </div>
           ) : (
-            <div
-              onDoubleClick={() => {
-                setPathDraft(tab.path);
-                setEditingPath(true);
-              }}
-              className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto"
-            >
+            <div className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto">
               {breadcrumbs.map((crumb, idx) => (
                 <React.Fragment key={crumb.path}>
                   {idx > 0 && (
@@ -502,13 +547,15 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={(e) => {
+                      e.stopPropagation();
                       void navigateTab(panel.id, tab.id, crumb.path, {
                         pushHistory: true,
-                      })
-                    }
+                      });
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
                       setCrumbMenu({
                         x: e.clientX,
                         y: e.clientY,
@@ -527,24 +574,10 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
               ))}
             </div>
           )}
-
-          {!editingPath && (
-            <button
-              type="button"
-              onClick={() => {
-                setPathDraft(tab.path);
-                setEditingPath(true);
-              }}
-              className="ml-1 p-0.5 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer shrink-0"
-              title="Edit path (Ctrl+L)"
-            >
-              <Pencil className="w-3 h-3" />
-            </button>
-          )}
         </div>
 
         {/* Inline Instant Filter */}
-        <div className="relative w-36 sm:w-44 shrink-0">
+        <div className="relative w-36 focus-within:w-48 transition-all shrink-0">
           <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             ref={filterInputRef}
@@ -565,18 +598,70 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
           )}
         </div>
 
-        {tab.elapsedMs !== null && (
-          <span
-            className="hidden lg:inline-flex items-center px-1.5 h-5 rounded text-[10px] font-mono tabular-nums bg-zinc-100 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 border border-zinc-200/80 dark:border-zinc-800 shrink-0"
-            title="Directory listing latency"
+        {/* + New Dropdown */}
+        <div className="relative shrink-0" ref={newMenuRef}>
+          <button
+            type="button"
+            onClick={() => setNewMenuOpen((v) => !v)}
+            className={`h-7 px-2 rounded-md text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer ${
+              newMenuOpen
+                ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                : "text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            }`}
+            title="Create new folder or file"
           >
-            {tab.elapsedMs}ms
-          </span>
-        )}
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden @[480px]:inline">New</span>
+            <ChevronDown className="w-3 h-3 opacity-65" />
+          </button>
+
+          {newMenuOpen && (
+            <div className="absolute right-0 top-full mt-1 w-44 rounded-lg bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 shadow-xl py-1 z-50 animate-fade-in">
+              <button
+                type="button"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  promptNewFolder(panel.id, tab.id);
+                }}
+                className="w-full text-left px-3 py-1.5 text-xs text-zinc-700 dark:text-zinc-200 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  <span>New Folder</span>
+                </span>
+                <span className="text-[10px] font-mono text-zinc-400">⌃⇧N</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  promptNewFile(panel.id, tab.id);
+                }}
+                className="w-full text-left px-3 py-1.5 text-xs text-zinc-700 dark:text-zinc-200 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center gap-2 cursor-pointer"
+              >
+                <FilePlus className="w-3.5 h-3.5" />
+                <span>New File</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Upload Button */}
+        <button
+          type="button"
+          onClick={() => void handleUploadClick()}
+          className="h-7 px-2 rounded-md text-xs font-medium inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer shrink-0"
+          title="Upload files to current directory"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          <span className="hidden @[540px]:inline">Upload</span>
+        </button>
       </div>
 
       {/* Column Headers */}
-      <div className="h-7 shrink-0 grid grid-cols-[minmax(180px,1fr)_72px_86px_96px_124px] items-center px-3 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 bg-zinc-50/90 dark:bg-[#111114] border-b border-zinc-200 dark:border-zinc-800/90 select-none">
+      <div
+        className={`h-7 shrink-0 ${tableGrid} items-center px-3 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 bg-zinc-50/90 dark:bg-[#111114] border-b border-zinc-200 dark:border-zinc-800/90 select-none`}
+      >
         <button
           type="button"
           onClick={() => setSort(panel.id, tab.id, "name")}
@@ -587,7 +672,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
         <button
           type="button"
           onClick={() => setSort(panel.id, tab.id, "type")}
-          className="text-left hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+          className="hidden @[420px]:block text-left hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
         >
           Type{sortIndicator("type")}
         </button>
@@ -601,7 +686,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
         <button
           type="button"
           onClick={() => setSort(panel.id, tab.id, "permissions")}
-          className="text-left hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+          className="hidden @[520px]:block text-left hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
         >
           Perms{sortIndicator("permissions")}
         </button>
@@ -676,7 +761,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                     }}
                     onDragLeave={() => setDropTargetPath(null)}
                     onDrop={(e) => handleDropOnDest(parentPath, e)}
-                    className={`grid grid-cols-[minmax(180px,1fr)_72px_86px_96px_124px] items-center px-3 text-xs cursor-pointer transition-colors ${
+                    className={`${tableGrid} items-center px-3 text-xs cursor-pointer transition-colors ${
                       isDropOver
                         ? "bg-indigo-500/20 ring-1 ring-inset ring-indigo-500"
                         : "hover:bg-zinc-100 dark:hover:bg-zinc-900/80 text-zinc-500"
@@ -686,9 +771,9 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                       <FolderUp className="w-4 h-4 text-zinc-400" />
                       <span>..</span>
                     </div>
+                    <span className="hidden @[420px]:block" />
                     <span />
-                    <span />
-                    <span />
+                    <span className="hidden @[520px]:block" />
                     <span />
                   </div>
                 );
@@ -740,7 +825,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                     height: `${vRow.size}px`,
                     transform: `translateY(${vRow.start}px)`,
                   }}
-                  className={`grid grid-cols-[minmax(180px,1fr)_72px_86px_96px_124px] items-center px-3 text-xs cursor-default transition-colors ${
+                  className={`${tableGrid} items-center px-3 text-xs cursor-default transition-colors ${
                     isDropOver
                       ? "bg-indigo-500/25 ring-1 ring-inset ring-indigo-500"
                       : isSelected
@@ -761,7 +846,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                       )}
                     </span>
                   </div>
-                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                  <span className="hidden @[420px]:block text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                     {entry.isDir
                       ? "Folder"
                       : getExt(entry.name).toUpperCase() || "File"}
@@ -769,7 +854,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                   <span className="text-[11px] text-zinc-500 dark:text-zinc-400 text-right pr-2 tabular-nums">
                     {entry.isDir ? "—" : formatBytes(entry.size)}
                   </span>
-                  <span className="text-[11px] font-mono text-zinc-400 dark:text-zinc-500 truncate">
+                  <span className="hidden @[520px]:block text-[11px] font-mono text-zinc-400 dark:text-zinc-500 truncate">
                     {entry.permissions}
                   </span>
                   <span className="text-[11px] text-zinc-500 dark:text-zinc-400 text-right tabular-nums">
@@ -782,26 +867,74 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
         )}
       </div>
 
-      {/* Compact Footer Bar */}
-      <div className="h-6 shrink-0 flex items-center justify-between px-3 text-[11px] text-zinc-500 dark:text-zinc-400 bg-zinc-50 dark:bg-[#111114] border-t border-zinc-200 dark:border-zinc-800/90 tabular-nums select-none">
-        <div className="flex items-center gap-3">
+      {/* Compact Footer Bar (h-6, 24px) */}
+      <div className="h-6 shrink-0 flex items-center justify-between gap-2 px-3 text-[11px] text-zinc-500 dark:text-zinc-400 bg-zinc-50 dark:bg-[#111114] border-t border-zinc-200 dark:border-zinc-800/90 tabular-nums select-none">
+        <div className="flex items-center gap-3 min-w-0 truncate">
           <span>
             {visibleEntries.length} item{visibleEntries.length === 1 ? "" : "s"}
           </span>
           {selectedItems.length > 0 && (
-            <span className="text-indigo-600 dark:text-indigo-400 font-medium">
+            <span className="text-indigo-600 dark:text-indigo-400 font-medium truncate">
               {selectedItems.length} selected
               {selectedBytes > 0 ? ` (${formatBytes(selectedBytes)})` : ""}
             </span>
           )}
-        </div>
-        <div className="flex items-center gap-2">
-          {panel.useRoot && (
-            <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium">
-              <Shield className="w-3 h-3" />
-              ROOT
+          {tab.elapsedMs !== null && (
+            <span
+              className="font-mono text-[10px] text-zinc-400 dark:text-zinc-500"
+              title="Directory listing latency"
+            >
+              {tab.elapsedMs}ms
             </span>
           )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() =>
+              void updateSettings({ showHidden: !settings.showHidden })
+            }
+            className={`h-5 px-1.5 rounded inline-flex items-center gap-1 text-[11px] transition-colors cursor-pointer ${
+              settings.showHidden
+                ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 font-medium"
+                : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+            }`}
+            title={
+              settings.showHidden
+                ? "Hide dotfiles (currently shown)"
+                : "Show hidden dotfiles"
+            }
+          >
+            {settings.showHidden ? (
+              <Eye className="w-3 h-3" />
+            ) : (
+              <EyeOff className="w-3 h-3" />
+            )}
+            <span className="hidden @[420px]:inline">Hidden</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!previewableFile}
+            onClick={() => {
+              if (!previewableFile) return;
+              openPreview({
+                serial: panel.serial,
+                path: previewableFile.path,
+                name: previewableFile.name,
+                useRoot: panel.useRoot,
+              });
+            }}
+            className="h-5 px-1.5 rounded inline-flex items-center gap-1 text-[11px] text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            title={
+              previewableFile
+                ? `Preview ${previewableFile.name} (Space)`
+                : "Select a single file to preview (Space)"
+            }
+          >
+            <Eye className="w-3 h-3" />
+            <span>Preview</span>
+          </button>
         </div>
       </div>
 

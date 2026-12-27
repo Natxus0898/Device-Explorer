@@ -135,6 +135,7 @@ interface ExplorerStore {
   tasks: Record<string, TaskProgressEvent>;
   taskPanelContext: Record<string, { serial: string; path: string }>;
   rightDock: RightDockMode;
+  dockSerial: string | null;
   dockWidth: number;
   dockFullWidth: boolean;
   previewTarget: PreviewTarget | null;
@@ -283,6 +284,7 @@ interface ExplorerStore {
   dismissTask: (taskId: string) => void;
 
   // Modal controls
+  setDockSerial: (serial: string | null) => void;
   setDockWidth: (width: number) => void;
   setDockFullWidth: (full: boolean) => void;
   setDeviceChooserOpen: (open: boolean) => void;
@@ -429,6 +431,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     const saved = loadPersistedWorkspace().rightDock;
     return saved === "preview" ? null : saved ?? null;
   })(),
+  dockSerial: null,
   dockWidth: (() => {
     try {
       const saved = Number(localStorage.getItem("de.dockWidth"));
@@ -1537,6 +1540,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     });
   },
 
+  setDockSerial: (serial) => set({ dockSerial: serial }),
   setDockWidth: (width) => {
     const clamped = Math.max(320, Math.min(1200, Math.round(width)));
     try {
