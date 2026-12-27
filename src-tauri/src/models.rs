@@ -588,3 +588,89 @@ pub struct IntentRequest {
     pub extras: Vec<IntentExtra>,
     pub use_root: bool,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyTier {
+    User,
+    RecommendedBloat,
+    OptionalSystem,
+    Protected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "package")]
+pub enum InstallSource {
+    PlayStore,
+    GalaxyStore,
+    AmazonAppstore,
+    XiaomiGetApps,
+    HuaweiAppGallery,
+    OemStore,
+    FDroid,
+    Preinstalled,
+    Sideloaded,
+    Other(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCleanerEntry {
+    pub package_name: String,
+    pub display_name: String,
+    pub apk_path: String,
+    pub is_system: bool,
+    pub is_disabled: bool,
+    pub is_uninstalled_for_user: bool,
+    pub install_source: InstallSource,
+    pub installer_package: String,
+    pub apk_bytes: u64,
+    pub data_bytes: u64,
+    pub cache_bytes: u64,
+    pub total_bytes: u64,
+    pub size_estimated: bool,
+    pub last_used_epoch: Option<i64>,
+    pub foreground_ms: u64,
+    pub safety_tier: SafetyTier,
+    pub bloat_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCleanerScanResponse {
+    pub apps: Vec<AppCleanerEntry>,
+    pub total_user_bytes: u64,
+    pub total_bloat_bytes: u64,
+    pub total_cache_bytes: u64,
+    pub diskstats_available: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanerAction {
+    Uninstall,
+    UninstallKeepData,
+    Disable,
+    Restore,
+    ClearData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanerBatchItem {
+    pub package_name: String,
+    pub action: CleanerAction,
+    pub is_system: bool,
+    pub is_uninstalled_for_user: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanerActionItemResult {
+    pub package_name: String,
+    pub action: CleanerAction,
+    pub ok: bool,
+    pub message: String,
+    pub backup_paths: Vec<String>,
+}

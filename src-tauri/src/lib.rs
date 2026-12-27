@@ -215,6 +215,10 @@ pub fn run() {
             commands::stop_screen_record,
             commands::capture_bugreport,
             commands::pull_latest_anr,
+            commands::cleaner_scan_apps,
+            commands::cleaner_execute_action,
+            commands::cleaner_execute_batch,
+            commands::cleaner_trim_caches,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -138,6 +138,7 @@ interface ExplorerStore {
   tasks: Record<string, TaskProgressEvent>;
   taskPanelContext: Record<string, { serial: string; path: string }>;
   rightDock: RightDockMode;
+  appsDockTab: "all" | "cleaner";
   dockSerial: string | null;
   dockWidth: number;
   dockFullWidth: boolean;
@@ -289,6 +290,7 @@ interface ExplorerStore {
   dismissTask: (taskId: string) => void;
 
   // Modal controls
+  setAppsDockTab: (tab: "all" | "cleaner") => void;
   setDockSerial: (serial: string | null) => void;
   setDockWidth: (width: number) => void;
   setDockFullWidth: (full: boolean) => void;
@@ -448,6 +450,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     const saved = loadPersistedWorkspace().rightDock;
     return saved === "preview" ? null : saved ?? null;
   })(),
+  appsDockTab: "all",
   dockSerial: null,
   dockWidth: (() => {
     try {
@@ -1628,6 +1631,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     });
   },
 
+  setAppsDockTab: (tab) => set({ appsDockTab: tab }),
   setDockSerial: (serial) => set({ dockSerial: serial }),
   setDockWidth: (width) => {
     const clamped = Math.max(320, Math.min(1200, Math.round(width)));

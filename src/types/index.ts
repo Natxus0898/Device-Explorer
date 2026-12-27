@@ -447,3 +447,72 @@ export interface IntentRequest {
   extras: IntentExtra[];
   useRoot: boolean;
 }
+
+export type SafetyTier =
+  | "user"
+  | "recommended_bloat"
+  | "optional_system"
+  | "protected";
+
+export type InstallSource =
+  | { kind: "play_store" }
+  | { kind: "galaxy_store" }
+  | { kind: "amazon_appstore" }
+  | { kind: "xiaomi_get_apps" }
+  | { kind: "huawei_app_gallery" }
+  | { kind: "oem_store" }
+  | { kind: "f_droid" }
+  | { kind: "preinstalled" }
+  | { kind: "sideloaded" }
+  | { kind: "other"; package: string };
+
+export interface AppCleanerEntry {
+  packageName: string;
+  displayName: string;
+  apkPath: string;
+  isSystem: boolean;
+  isDisabled: boolean;
+  isUninstalledForUser: boolean;
+  installSource: InstallSource;
+  installerPackage: string;
+  apkBytes: number;
+  dataBytes: number;
+  cacheBytes: number;
+  totalBytes: number;
+  sizeEstimated: boolean;
+  lastUsedEpoch: number | null;
+  foregroundMs: number;
+  safetyTier: SafetyTier;
+  bloatReason: string | null;
+}
+
+export interface AppCleanerScanResponse {
+  apps: AppCleanerEntry[];
+  totalUserBytes: number;
+  totalBloatBytes: number;
+  totalCacheBytes: number;
+  diskstatsAvailable: boolean;
+  elapsedMs: number;
+}
+
+export type CleanerAction =
+  | "uninstall"
+  | "uninstall_keep_data"
+  | "disable"
+  | "restore"
+  | "clear_data";
+
+export interface CleanerBatchItem {
+  packageName: string;
+  action: CleanerAction;
+  isSystem: boolean;
+  isUninstalledForUser: boolean;
+}
+
+export interface CleanerActionItemResult {
+  packageName: string;
+  action: CleanerAction;
+  ok: boolean;
+  message: string;
+  backupPaths: string[];
+}

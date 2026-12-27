@@ -49,6 +49,7 @@ export const CommandPalette: React.FC = () => {
   const settings = useExplorerStore((s) => s.settings);
 
   const openRightDock = useExplorerStore((s) => s.openRightDock);
+  const setAppsDockTab = useExplorerStore((s) => s.setAppsDockTab);
   const bumpSnapshotTick = useExplorerStore((s) => s.bumpSnapshotTick);
   const setDockFullWidth = useExplorerStore((s) => s.setDockFullWidth);
   const setDeviceChooserOpen = useExplorerStore((s) => s.setDeviceChooserOpen);
@@ -123,8 +124,20 @@ export const CommandPalette: React.FC = () => {
         group: "Developer Tools",
         icon: Package,
         run: () => {
+          setAppsDockTab("all");
           setDockFullWidth(false);
           openRightDock("apps");
+        },
+      },
+      {
+        id: "app-cleaner",
+        label: "Open Interactive App Cleaner (Smart Triage & Uninstaller)",
+        group: "Developer Tools",
+        icon: ShieldAlert,
+        run: () => {
+          setAppsDockTab("cleaner");
+          openRightDock("apps");
+          setDockFullWidth(true);
         },
       },
       {
@@ -351,6 +364,7 @@ export const CommandPalette: React.FC = () => {
       refreshDevices,
       refreshTab,
       setAboutModalOpen,
+      setAppsDockTab,
       setDeviceChooserOpen,
       setDockFullWidth,
       setPermissionLintOpen,

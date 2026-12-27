@@ -9,11 +9,13 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::adb::{
-    apk, capture, ddms, devices, devtools, layout, mirror, profiler, shell, snapshot, sync, tunnels,
+    apk, capture, cleaner, ddms, devices, devtools, layout, mirror, profiler, shell, snapshot,
+    sync, tunnels,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ActiveAppWindow, AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo,
+    ActiveAppWindow, AppCleanerScanResponse, AppSettings, BookmarkData, CleanerAction,
+    CleanerActionItemResult, CleanerBatchItem, ConflictAction, ConflictItem, DashboardInfo,
     DdmsProcessInfo, DeviceCapabilities, DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind,
     FilePreviewResponse, GfxInfoSummary, IntentRequest, LayoutCaptureResponse, LayoutNode, LintHit,
     ListDirResponse, MdnsServiceInfo, MemInfoSummary, PackageDetails, PackageInfo,
@@ -1694,4 +1696,61 @@ pub async fn capture_bugreport(
 #[tauri::command]
 pub async fn pull_latest_anr(serial: String) -> Result<String, String> {
     capture::pull_latest_anr(&serial).await.map_err(Into::into)
+}
+
+// --- Interactive App Cleaner / Uninstaller Commands ---
+
+#[tauri::command]
+pub async fn cleaner_scan_apps(serial: String) -> Result<AppCleanerScanResponse, String> {
+    cleaner::scan_apps(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn cleaner_execute_action(
+    serial: String,
+    package_name: String,
+    action: CleanerAction,
+    is_system: bool,
+    is_uninstalled_for_user: bool,
+    backup_dir: Option<String>,
+) -> Result<CleanerActionItemResult, String> {
+    let backup_path = backup_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cancel_token = CancellationToken::new();
+    cleaner::execute_cleaner_action(
+        &serial,
+        &package_name,
+        action,
+        is_system,
+        is_uninstalled_for_user,
+        backup_path.as_deref(),
+        &cancel_token,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn cleaner_execute_batch(
+    serial: String,
+    items: Vec<CleanerBatchItem>,
+    backup_dir: Option<String>,
+) -> Result<Vec<CleanerActionItemResult>, String> {
+    let backup_path = backup_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cancel_token = CancellationToken::new();
+    cleaner::execute_cleaner_batch(&serial, items, backup_path.as_deref(), &cancel_token)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn cleaner_trim_caches(serial: String) -> Result<String, String> {
+    cleaner::trim_all_caches(&serial).await.map_err(Into::into)
 }

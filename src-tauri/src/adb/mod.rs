@@ -1,5 +1,6 @@
 pub mod apk;
 pub mod capture;
+pub mod cleaner;
 pub mod ddms;
 pub mod devices;
 pub mod devtools;

@@ -2,8 +2,12 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveAppWindow,
+  AppCleanerScanResponse,
   AppSettings,
   BookmarkData,
+  CleanerAction,
+  CleanerActionItemResult,
+  CleanerBatchItem,
   ConflictItem,
   DashboardInfo,
   DeviceInfo,
@@ -357,6 +361,41 @@ export const api = {
 
   pullLatestAnr: (serial: string) =>
     invoke<string>("pull_latest_anr", { serial }),
+
+  // Interactive App Cleaner / Uninstaller
+  cleanerScanApps: (serial: string) =>
+    invoke<AppCleanerScanResponse>("cleaner_scan_apps", { serial }),
+
+  cleanerExecuteAction: (
+    serial: string,
+    packageName: string,
+    action: CleanerAction,
+    isSystem: boolean,
+    isUninstalledForUser: boolean,
+    backupDir?: string | null
+  ) =>
+    invoke<CleanerActionItemResult>("cleaner_execute_action", {
+      serial,
+      packageName,
+      action,
+      isSystem,
+      isUninstalledForUser,
+      backupDir: backupDir ?? null,
+    }),
+
+  cleanerExecuteBatch: (
+    serial: string,
+    items: CleanerBatchItem[],
+    backupDir?: string | null
+  ) =>
+    invoke<CleanerActionItemResult[]>("cleaner_execute_batch", {
+      serial,
+      items,
+      backupDir: backupDir ?? null,
+    }),
+
+  cleanerTrimCaches: (serial: string) =>
+    invoke<string>("cleaner_trim_caches", { serial }),
 
   onWirelessStatus: (
     cb: (ev: WirelessStatusEvent) => void

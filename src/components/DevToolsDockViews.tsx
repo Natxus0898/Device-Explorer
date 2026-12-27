@@ -63,6 +63,7 @@ import type {
   ScreenshotResponse,
   TunnelEntry,
 } from "../types";
+import { AppCleanerView } from "./AppCleanerView";
 import {
   DockEmptyState,
   PopoverButton,
@@ -885,6 +886,8 @@ export const AppsDockView: React.FC = () => {
   const addToast = useExplorerStore((s) => s.addToast);
   const openConfirmModal = useExplorerStore((s) => s.openConfirmModal);
   const navigateToSearchHit = useExplorerStore((s) => s.navigateToSearchHit);
+  const appsDockTab = useExplorerStore((s) => s.appsDockTab);
+  const setAppsDockTab = useExplorerStore((s) => s.setAppsDockTab);
 
   const [filter, setFilter] = useState<PkgFilter>("user");
   const [query, setQuery] = useState("");
@@ -1069,6 +1072,44 @@ export const AppsDockView: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col">
+      {/* Top 2-Mode Switcher: All Apps | Smart Cleaner */}
+      <div className="px-2.5 pt-2 pb-1.5 bg-white dark:bg-[#111114] border-b border-zinc-200 dark:border-zinc-800/80 shrink-0">
+        <div className="grid grid-cols-2 gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
+          <button
+            type="button"
+            onClick={() => setAppsDockTab("all")}
+            className={`h-6 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+              appsDockTab === "all"
+                ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+            }`}
+          >
+            <Package className="w-3 h-3" />
+            <span>All Apps</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAppsDockTab("cleaner")}
+            className={`h-6 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+              appsDockTab === "cleaner"
+                ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+            }`}
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>Smart Cleaner</span>
+          </button>
+        </div>
+      </div>
+
+      {appsDockTab === "cleaner" ? (
+        <AppCleanerView
+          serial={serial}
+          serialUseRoot={serialUseRoot}
+          onPackagesMutated={() => void fetchPackages(serial, true)}
+        />
+      ) : (
+      <>
       {/* Compact Header: Segmented Filter + Search & Refresh */}
       <div className="p-2.5 border-b border-zinc-200 dark:border-zinc-800/80 space-y-2 bg-white dark:bg-[#111114]">
         <div className="grid grid-cols-4 gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
@@ -1486,6 +1527,8 @@ export const AppsDockView: React.FC = () => {
           </div>
         )}
       </div>
+      </>
+      )}
     </div>
   );
 };
