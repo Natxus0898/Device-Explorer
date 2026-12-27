@@ -8,12 +8,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::adb::{apk, devices, devtools, layout, mirror, shell, sync};
+use crate::adb::{apk, ddms, devices, devtools, layout, mirror, shell, sync};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ActiveAppWindow, AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo,
     DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse,
-    LayoutCaptureResponse, LintHit, ListDirResponse, PackageDetails, PackageInfo,
+    LayoutCaptureResponse, LayoutNode, LintHit, ListDirResponse, PackageDetails, PackageInfo,
     ScreenshotResponse, ShellCommandResult, UploadPlanItem,
 };
 use crate::storage;
@@ -1245,6 +1245,55 @@ pub async fn capture_app_view_hierarchy(
     package_name: String,
 ) -> Result<LayoutCaptureResponse, String> {
     layout::capture_app_view_hierarchy(&serial, &package_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn ddms_dump_hierarchy(
+    serial: String,
+    pid: u32,
+    view_root: String,
+) -> Result<LayoutCaptureResponse, String> {
+    ddms::ddms_dump_hierarchy(&serial, pid, &view_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn ddms_profile_view(
+    serial: String,
+    pid: u32,
+    view_root: String,
+    view_node: String,
+    root_node: LayoutNode,
+) -> Result<LayoutNode, String> {
+    ddms::ddms_profile_view(&serial, pid, &view_root, &view_node, root_node)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn ddms_capture_view(
+    serial: String,
+    pid: u32,
+    view_root: String,
+    view_node: String,
+) -> Result<String, String> {
+    ddms::ddms_capture_view(&serial, pid, &view_root, &view_node)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn ddms_view_action(
+    serial: String,
+    pid: u32,
+    view_root: String,
+    view_node: String,
+    action: String,
+) -> Result<String, String> {
+    ddms::ddms_view_action(&serial, pid, &view_root, &view_node, &action)
         .await
         .map_err(Into::into)
 }

@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use base64::Engine as _;
 
+use crate::adb::ddms;
 use crate::adb::mirror::parse_display_info;
 use crate::adb::protocol::run_exec_bytes;
 use crate::adb::shell::{run_shell, shell_escape};
@@ -59,6 +60,8 @@ pub async fn capture_layout_hierarchy(serial: &str) -> AppResult<LayoutCaptureRe
         active_activity,
         active_package,
         source: "uiautomator".to_string(),
+        jdwp_pid: None,
+        jdwp_view_root: None,
         node_count,
         root,
         raw_xml,
@@ -329,6 +332,7 @@ pub fn parse_uiautomator_xml(xml: &str) -> AppResult<(LayoutNode, u32)> {
         }
 
         let bounds = union_bounds(&children);
+        let view_count: u32 = 1 + children.iter().map(|c| c.view_count).sum::<u32>();
         total_count += 1;
         let root = LayoutNode {
             id: "0".to_string(),
@@ -358,6 +362,13 @@ pub fn parse_uiautomator_xml(xml: &str) -> AppResult<(LayoutNode, u32)> {
             view_hash: String::new(),
             visibility: "VISIBLE".to_string(),
             view_flags: String::new(),
+            view_count,
+            will_not_draw: false,
+            padding: [0, 0, 0, 0],
+            margin: None,
+            baseline: 0,
+            profile: None,
+            properties: BTreeMap::new(),
             children,
         };
         Ok((root, total_count))
@@ -432,6 +443,7 @@ fn build_layout_node(
         ));
     }
 
+    let view_count: u32 = 1 + children.iter().map(|c| c.view_count).sum::<u32>();
     LayoutNode {
         id: id.to_string(),
         index,
@@ -457,6 +469,13 @@ fn build_layout_node(
         view_hash: String::new(),
         visibility: "VISIBLE".to_string(),
         view_flags: String::new(),
+        view_count,
+        will_not_draw: false,
+        padding: [0, 0, 0, 0],
+        margin: None,
+        baseline: 0,
+        profile: None,
+        properties: BTreeMap::new(),
         children,
     }
 }
@@ -579,14 +598,56 @@ fn parse_xml_attributes(input: &str) -> HashMap<String, String> {
 }
 
 /// List active Android application Activities / Windows for DDMS app-specific inspection.
+/// Runs JDWP debuggable window discovery and `dumpsys` activity discovery in parallel,
+/// placing JDWP debuggable windows first and merging non-duplicate `dumpsys` windows below.
 pub async fn list_active_windows(serial: &str) -> AppResult<Vec<ActiveAppWindow>> {
-    let raw = run_shell(
-        serial,
-        "dumpsys activity activities 2>/dev/null | grep -E 'ACTIVITY |mResumedActivity|topResumedActivity|Hist #'",
-        false,
-    )
-    .await?;
-    Ok(parse_active_windows(&raw))
+    let (jdwp_res, dumpsys_res) = tokio::join!(
+        ddms::list_jdwp_windows(serial),
+        run_shell(
+            serial,
+            "dumpsys activity activities 2>/dev/null | grep -E 'ACTIVITY |mResumedActivity|topResumedActivity|Hist #'",
+            false,
+        ),
+    );
+
+    let mut jdwp_windows = jdwp_res.unwrap_or_default();
+    let dumpsys_windows = match dumpsys_res {
+        Ok(raw) => parse_active_windows(&raw),
+        Err(e) => {
+            if jdwp_windows.is_empty() {
+                return Err(e);
+            }
+            Vec::new()
+        }
+    };
+
+    let top_pkg = dumpsys_windows
+        .iter()
+        .find(|w| w.is_top)
+        .map(|w| w.package_name.clone())
+        .unwrap_or_default();
+
+    let mut seen_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut jdwp_pkgs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for w in &mut jdwp_windows {
+        if !top_pkg.is_empty() && w.package_name == top_pkg {
+            w.is_top = true;
+        }
+        jdwp_pkgs.insert(w.package_name.clone());
+        seen_keys.insert((w.package_name.clone(), w.activity_name.clone()));
+    }
+
+    let mut merged = jdwp_windows;
+    for w in dumpsys_windows {
+        let key = (w.package_name.clone(), w.activity_name.clone());
+        if seen_keys.contains(&key) || jdwp_pkgs.contains(&w.package_name) {
+            continue;
+        }
+        seen_keys.insert(key);
+        merged.push(w);
+    }
+
+    Ok(merged)
 }
 
 pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
@@ -601,6 +662,7 @@ pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
             activity_name: top_act.clone(),
             pid: String::new(),
             is_top: true,
+            jdwp_view_root: None,
         });
     }
 
@@ -631,6 +693,7 @@ pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
                             activity_name: full_act,
                             pid: pid.clone(),
                             is_top: false,
+                            jdwp_view_root: None,
                         });
                     } else if !pid.is_empty() {
                         if let Some(existing) = windows.iter_mut().find(|w| w.package_name == pkg && w.pid.is_empty()) {
@@ -689,6 +752,8 @@ pub async fn capture_app_view_hierarchy(
         active_activity,
         active_package,
         source: "dumpsys".to_string(),
+        jdwp_pid: None,
+        jdwp_view_root: None,
         node_count,
         root,
         raw_xml: hierarchy_text,
@@ -863,17 +928,21 @@ pub fn parse_dumpsys_view_hierarchy(
 
         let kids = &children_idx[idx];
         let mut assembled_kids = Vec::with_capacity(kids.len());
+        let mut view_count = 1u32;
         for (pos, &child_idx) in kids.iter().enumerate() {
             let cid = format!("{}.{}", id_str, pos);
-            assembled_kids.push(assemble(
+            let child = assemble(
                 child_idx,
                 &cid,
                 pos as u32,
                 &structural,
                 children_idx,
                 slots,
-            ));
+            );
+            view_count += child.view_count;
+            assembled_kids.push(child);
         }
+        node.view_count = view_count;
         node.children = assembled_kids;
         node
     }
@@ -886,6 +955,7 @@ pub fn parse_dumpsys_view_hierarchy(
             let cid = format!("0.{}", pos);
             kids.push(assemble(r_idx, &cid, pos as u32, "/hierarchy", &children_idx, &mut slots));
         }
+        let view_count: u32 = 1 + kids.iter().map(|c| c.view_count).sum::<u32>();
         LayoutNode {
             id: "0".to_string(),
             index: 0,
@@ -918,6 +988,13 @@ pub fn parse_dumpsys_view_hierarchy(
             view_hash: String::new(),
             visibility: "VISIBLE".to_string(),
             view_flags: String::new(),
+            view_count,
+            will_not_draw: false,
+            padding: [0, 0, 0, 0],
+            margin: None,
+            baseline: 0,
+            profile: None,
+            properties: BTreeMap::new(),
             children: kids,
         }
     };
@@ -978,6 +1055,13 @@ fn parse_dumpsys_view_line(
                     view_hash: hash.to_string(),
                     visibility: "VISIBLE".to_string(),
                     view_flags: "V.E......".to_string(),
+                    view_count: 1,
+                    will_not_draw: false,
+                    padding: [0, 0, 0, 0],
+                    margin: None,
+                    baseline: 0,
+                    profile: None,
+                    properties: BTreeMap::new(),
                     children: Vec::new(),
                 },
             });
@@ -1078,6 +1162,13 @@ fn parse_dumpsys_view_line(
             view_hash,
             visibility,
             view_flags: format!("{} {}", flags1, flags2),
+            view_count: 1,
+            will_not_draw: false,
+            padding: [0, 0, 0, 0],
+            margin: None,
+            baseline: 0,
+            profile: None,
+            properties: BTreeMap::new(),
             children: Vec::new(),
         },
     })

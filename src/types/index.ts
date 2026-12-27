@@ -245,6 +245,20 @@ export interface LayoutBounds {
   height: number;
 }
 
+export interface ViewPropertyItem {
+  name: string;
+  value: string;
+}
+
+export interface ProfileMetrics {
+  measureMs: number;
+  layoutMs: number;
+  drawMs: number;
+  measureRating: "none" | "green" | "yellow" | "red";
+  layoutRating: "none" | "green" | "yellow" | "red";
+  drawRating: "none" | "green" | "yellow" | "red";
+}
+
 export interface LayoutNode {
   id: string;
   index: number;
@@ -270,6 +284,13 @@ export interface LayoutNode {
   viewHash?: string;
   visibility?: "VISIBLE" | "INVISIBLE" | "GONE" | "";
   viewFlags?: string;
+  viewCount?: number;
+  willNotDraw?: boolean;
+  padding?: [number, number, number, number];
+  margin?: [number, number, number, number] | null;
+  baseline?: number;
+  profile?: ProfileMetrics | null;
+  properties?: Record<string, ViewPropertyItem[]>;
   children: LayoutNode[];
 }
 
@@ -278,6 +299,7 @@ export interface ActiveAppWindow {
   activityName: string;
   pid: string;
   isTop: boolean;
+  jdwpViewRoot?: string | null;
 }
 
 export interface LayoutCaptureResponse {
@@ -287,7 +309,9 @@ export interface LayoutCaptureResponse {
   density: number;
   activeActivity: string;
   activePackage: string;
-  source?: "uiautomator" | "dumpsys";
+  source?: "ddms-jdwp" | "dumpsys" | "uiautomator";
+  jdwpPid?: number | null;
+  jdwpViewRoot?: string | null;
   nodeCount: number;
   root: LayoutNode;
   rawXml: string;

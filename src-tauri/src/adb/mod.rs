@@ -1,4 +1,5 @@
 pub mod apk;
+pub mod ddms;
 pub mod devices;
 pub mod devtools;
 pub mod layout;

@@ -5,20 +5,120 @@ pub mod models;
 pub mod storage;
 pub mod tasks;
 
+use std::sync::{Arc, Mutex};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+
 use crate::adb::devices::spawn_device_tracker;
+use crate::models::WindowState;
 use crate::tasks::TaskManager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt().try_init();
 
+    let last_normal_state = Arc::new(Mutex::new(
+        storage::load_window_state().unwrap_or_default(),
+    ));
+    let state_for_events = last_normal_state.clone();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(TaskManager::new())
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(win) = app.get_webview_window("main") {
+                if let Some(saved) = storage::load_window_state() {
+                    let w = saved.width.clamp(900, 7680);
+                    let h = saved.height.clamp(580, 4320);
+                    let _ = win.set_size(PhysicalSize::new(w, h));
+
+                    // Validate position against available monitors so window is never off-screen
+                    let on_screen = win
+                        .available_monitors()
+                        .ok()
+                        .map(|mons| {
+                            mons.iter().any(|m| {
+                                let pos = m.position();
+                                let sz = m.size();
+                                saved.x >= pos.x - (w as i32) + 80
+                                    && saved.x < pos.x + sz.width as i32 - 80
+                                    && saved.y >= pos.y - 20
+                                    && saved.y < pos.y + sz.height as i32 - 80
+                            })
+                        })
+                        .unwrap_or(false);
+                    if on_screen {
+                        let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
+                    }
+                    if saved.maximized {
+                        let _ = win.maximize();
+                    }
+                }
+
+                // Safety fallback: ensure window becomes visible even if frontend init is slow
+                let win_fallback = win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    if !win_fallback.is_visible().unwrap_or(true) {
+                        let _ = win_fallback.show();
+                    }
+                });
+            }
+
             spawn_device_tracker(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    let is_min = window.is_minimized().unwrap_or(false);
+                    if is_min {
+                        return;
+                    }
+                    if let Ok(mut guard) = state_for_events.lock() {
+                        guard.maximized = is_max;
+                        if !is_max {
+                            if let (Ok(pos), Ok(sz)) =
+                                (window.outer_position(), window.inner_size())
+                            {
+                                if sz.width >= 900 && sz.height >= 580 {
+                                    guard.x = pos.x;
+                                    guard.y = pos.y;
+                                    guard.width = sz.width;
+                                    guard.height = sz.height;
+                                }
+                            }
+                        }
+                    }
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    if let Ok(mut guard) = state_for_events.lock() {
+                        guard.maximized = is_max;
+                        if !is_max && !window.is_minimized().unwrap_or(false) {
+                            if let (Ok(pos), Ok(sz)) =
+                                (window.outer_position(), window.inner_size())
+                            {
+                                if sz.width >= 900 && sz.height >= 580 {
+                                    *guard = WindowState {
+                                        x: pos.x,
+                                        y: pos.y,
+                                        width: sz.width,
+                                        height: sz.height,
+                                        maximized: false,
+                                    };
+                                }
+                            }
+                        }
+                        let _ = storage::save_window_state(&guard);
+                    }
+                }
+                _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_devices,
@@ -76,6 +176,10 @@ pub fn run() {
             commands::capture_layout_hierarchy,
             commands::list_active_windows,
             commands::capture_app_view_hierarchy,
+            commands::ddms_dump_hierarchy,
+            commands::ddms_profile_view,
+            commands::ddms_capture_view,
+            commands::ddms_view_action,
             commands::export_text_file,
         ])
         .run(tauri::generate_context!())

@@ -214,6 +214,28 @@ impl Default for BookmarkData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            x: 100,
+            y: 80,
+            width: 1360,
+            height: 860,
+            maximized: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: String,
     pub show_hidden: bool,
@@ -312,7 +334,7 @@ pub struct LayoutBounds {
     pub height: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutNode {
     pub id: String,
@@ -342,7 +364,39 @@ pub struct LayoutNode {
     pub visibility: String,
     #[serde(default)]
     pub view_flags: String,
+    #[serde(default)]
+    pub view_count: u32,
+    #[serde(default)]
+    pub will_not_draw: bool,
+    #[serde(default)]
+    pub padding: [i32; 4],
+    #[serde(default)]
+    pub margin: Option<[i32; 4]>,
+    #[serde(default)]
+    pub baseline: i32,
+    #[serde(default)]
+    pub profile: Option<ProfileMetrics>,
+    #[serde(default)]
+    pub properties: std::collections::BTreeMap<String, Vec<ViewPropertyItem>>,
     pub children: Vec<LayoutNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewPropertyItem {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileMetrics {
+    pub measure_ms: f64,
+    pub layout_ms: f64,
+    pub draw_ms: f64,
+    pub measure_rating: String,
+    pub layout_rating: String,
+    pub draw_rating: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -352,6 +406,8 @@ pub struct ActiveAppWindow {
     pub activity_name: String,
     pub pid: String,
     pub is_top: bool,
+    #[serde(default)]
+    pub jdwp_view_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,6 +421,10 @@ pub struct LayoutCaptureResponse {
     pub active_package: String,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub jdwp_pid: Option<u32>,
+    #[serde(default)]
+    pub jdwp_view_root: Option<String>,
     pub node_count: u32,
     pub root: LayoutNode,
     pub raw_xml: String,

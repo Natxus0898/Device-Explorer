@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
+  Activity,
   AppWindow,
   Box,
   Check,
@@ -13,16 +14,20 @@ import {
   Eye,
   FileJson,
   GitFork,
+  Image,
   Layers,
+  LayoutGrid,
   LayoutPanelLeft,
   Loader2,
   Maximize2,
   MousePointerClick,
   PanelLeft,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Smartphone,
+  Terminal,
   X,
   ZoomIn,
   ZoomOut,
@@ -46,6 +51,37 @@ interface HoverTooltipState {
   node: LayoutNode;
   clientX: number;
   clientY: number;
+}
+
+interface CaptureDisplayModalState {
+  node: LayoutNode;
+  base64Png: string;
+}
+
+const PROPERTY_CATEGORY_ORDER = [
+  "layout",
+  "measurement",
+  "drawing",
+  "padding",
+  "text",
+  "focus",
+  "scrolling",
+  "miscellaneous",
+];
+
+function windowOptionKey(w: ActiveAppWindow): string {
+  if (w.jdwpViewRoot) return `jdwp:${w.pid}:${w.jdwpViewRoot}`;
+  return `pkg:${w.packageName}:${w.activityName}:${w.pid}`;
+}
+
+function formatWindowOptionLabel(w: ActiveAppWindow): string {
+  const star = w.isTop ? "★ " : "";
+  const shortAct = w.activityName ? w.activityName.split(".").pop() || "" : "";
+  if (w.jdwpViewRoot) {
+    const actPart = shortAct ? ` — ${shortAct}` : "";
+    return `${star}[JDWP] ${w.packageName}${actPart} (pid ${w.pid})`;
+  }
+  return `${star}${w.packageName}${shortAct ? ` (${shortAct})` : ""}`;
 }
 
 function flattenNodes(root: LayoutNode): LayoutNode[] {
@@ -193,8 +229,23 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   const [workspaceMode, setWorkspaceMode] = useState<"ddms_graph" | "screen_outline">("ddms_graph");
   const [activeWindows, setActiveWindows] = useState<ActiveAppWindow[]>([]);
   const [windowsLoading, setWindowsLoading] = useState(false);
-  const [selectedPackage, setSelectedPackage] = useState<string>("top");
+  const [selectedWindowKey, setSelectedWindowKey] = useState<string>("top");
   const [showScreenPreview, setShowScreenPreview] = useState(true);
+  const [previewMode, setPreviewMode] = useState<"screen" | "wireframe">("screen");
+
+  // Attributes panel tabs & PropertyViewer state
+  const [attrTab, setAttrTab] = useState<"summary" | "properties">("summary");
+  const [propSearch, setPropSearch] = useState("");
+  const [collapsedPropGroups, setCollapsedPropGroups] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  // DDMS Live Actions & CaptureDisplay Modal state
+  const [ddmsActionLoading, setDdmsActionLoading] = useState<string | null>(null);
+  const [captureDisplayModal, setCaptureDisplayModal] =
+    useState<CaptureDisplayModalState | null>(null);
+  const [displayBg, setDisplayBg] = useState<"black" | "white">("black");
+  const [showExtras, setShowExtras] = useState<boolean>(true);
 
   // View toggles
   const [showAllBounds, setShowAllBounds] = useState(true);
@@ -301,9 +352,21 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     setLoading(true);
     setError(null);
     try {
+      const selectedWin = activeWindows.find(
+        (w) => windowOptionKey(w) === selectedWindowKey
+      );
       const res =
         captureSource === "ddms"
-          ? await api.captureAppViewHierarchy(serial, selectedPackage || "top")
+          ? selectedWin?.jdwpViewRoot
+            ? await api.ddmsDumpHierarchy(
+                serial,
+                Number(selectedWin.pid),
+                selectedWin.jdwpViewRoot
+              )
+            : await api.captureAppViewHierarchy(
+                serial,
+                selectedWin ? selectedWin.packageName : "top"
+              )
           : await api.captureLayoutHierarchy(serial);
       layoutCaptureCache.set(serial, res);
       setCapture(res);
@@ -327,7 +390,119 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [addToast, serial, captureSource, selectedPackage]);
+  }, [addToast, serial, captureSource, activeWindows, selectedWindowKey]);
+
+  // Close CaptureDisplay modal on Escape
+  useEffect(() => {
+    if (!captureDisplayModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCaptureDisplayModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [captureDisplayModal]);
+
+  const isJdwpLive =
+    capture?.source === "ddms-jdwp" &&
+    capture.jdwpPid != null &&
+    Boolean(capture.jdwpViewRoot);
+
+  const getDdmsTarget = useCallback(() => {
+    if (!capture || capture.jdwpPid == null || !capture.jdwpViewRoot) return null;
+    const targetNode = selectedNode ?? capture.root;
+    const viewNodeKey = targetNode.viewHash
+      ? `${targetNode.className}@${targetNode.viewHash}`
+      : targetNode.className;
+    return {
+      pid: capture.jdwpPid,
+      viewRoot: capture.jdwpViewRoot,
+      targetNode,
+      viewNodeKey,
+    };
+  }, [capture, selectedNode]);
+
+  const handleDdmsProfile = useCallback(async () => {
+    if (!serial || !capture) return;
+    const target = getDdmsTarget();
+    if (!target) return;
+    setDdmsActionLoading("profile");
+    try {
+      const profiledRoot = await api.ddmsProfileView(
+        serial,
+        target.pid,
+        target.viewRoot,
+        target.viewNodeKey,
+        capture.root
+      );
+      setCapture((prev) => {
+        if (!prev) return prev;
+        const updated: LayoutCaptureResponse = { ...prev, root: profiledRoot };
+        layoutCaptureCache.set(serial, updated);
+        return updated;
+      });
+      addToast(
+        "success",
+        `Profiled ${target.targetNode.shortClass} (Measure / Layout / Draw)`
+      );
+    } catch (err) {
+      addToast("error", `Profile Nodes failed: ${String(err)}`);
+    } finally {
+      setDdmsActionLoading(null);
+    }
+  }, [serial, capture, getDdmsTarget, addToast]);
+
+  const handleDdmsCaptureView = useCallback(async () => {
+    if (!serial) return;
+    const target = getDdmsTarget();
+    if (!target) return;
+    setDdmsActionLoading("capture");
+    try {
+      const base64Png = await api.ddmsCaptureView(
+        serial,
+        target.pid,
+        target.viewRoot,
+        target.viewNodeKey
+      );
+      setCaptureDisplayModal({
+        node: target.targetNode,
+        base64Png,
+      });
+    } catch (err) {
+      addToast("error", `Display View failed: ${String(err)}`);
+    } finally {
+      setDdmsActionLoading(null);
+    }
+  }, [serial, getDdmsTarget, addToast]);
+
+  const handleDdmsViewAction = useCallback(
+    async (action: "invalidate" | "request_layout" | "dump_displaylist") => {
+      if (!serial) return;
+      const target = getDdmsTarget();
+      if (!target) return;
+      setDdmsActionLoading(action);
+      try {
+        await api.ddmsViewAction(
+          serial,
+          target.pid,
+          target.viewRoot,
+          target.viewNodeKey,
+          action
+        );
+        const label =
+          action === "invalidate"
+            ? "Invalidated"
+            : action === "request_layout"
+            ? "Requested layout on"
+            : "Dumped display list for";
+        addToast("success", `${label} ${target.targetNode.shortClass}`);
+      } catch (err) {
+        addToast("error", `DDMS action failed: ${String(err)}`);
+      } finally {
+        setDdmsActionLoading(null);
+      }
+    },
+    [serial, getDdmsTarget, addToast]
+  );
 
   // Search matching & visible tree rows
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -1018,30 +1193,28 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
           {captureSource === "ddms" && (
             <div className="flex items-center gap-1 min-w-0">
               <select
-                value={selectedPackage}
-                onChange={(e) => setSelectedPackage(e.target.value)}
+                value={selectedWindowKey}
+                onChange={(e) => setSelectedWindowKey(e.target.value)}
                 disabled={!serial}
-                className="h-7 px-2 rounded-md text-[11px] font-mono bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[210px]"
-                title="Target application / activity window for DDMS hierarchy dump"
+                className="h-7 px-2 rounded-md text-[11px] font-mono bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[260px]"
+                title="Target application / JDWP window for DDMS hierarchy dump"
               >
                 <option value="top">Top Activity (Foreground)</option>
-                {activeWindows.map((w) => (
-                  <option
-                    key={`${w.packageName}:${w.activityName}:${w.pid}`}
-                    value={w.packageName}
-                  >
-                    {w.isTop ? "★ " : ""}
-                    {w.packageName}
-                    {w.activityName ? ` (${w.activityName.split(".").pop()})` : ""}
-                  </option>
-                ))}
+                {activeWindows.map((w) => {
+                  const key = windowOptionKey(w);
+                  return (
+                    <option key={key} value={key}>
+                      {formatWindowOptionLabel(w)}
+                    </option>
+                  );
+                })}
               </select>
               <button
                 type="button"
                 disabled={!serial || windowsLoading}
                 onClick={() => void refreshActiveWindows()}
                 className="h-7 w-7 rounded-md bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 shrink-0"
-                title="Refresh active app windows"
+                title="Refresh active app & JDWP windows"
               >
                 <RefreshCw
                   className={`w-3 h-3 ${windowsLoading ? "animate-spin" : ""}`}
@@ -1226,61 +1399,162 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
             isWide ? "flex-row" : "flex-col"
           }`}
         >
-          {/* Optional Compact Screen Preview Side Strip */}
+          {/* Optional Compact Screen / Wireframe LayoutViewer Side Strip */}
           {showScreenPreview && capture && (
             <div
-              className={`relative flex flex-col items-center justify-center overflow-auto bg-zinc-100/70 dark:bg-[#09090b] p-2.5 ${
+              className={`relative flex flex-col items-center justify-between overflow-auto bg-zinc-100/70 dark:bg-[#09090b] p-2.5 gap-2 ${
                 isWide
-                  ? "w-[220px] shrink-0 border-r border-zinc-200 dark:border-zinc-800"
-                  : "h-[30%] shrink-0 border-b border-zinc-200 dark:border-zinc-800"
+                  ? "w-[228px] shrink-0 border-r border-zinc-200 dark:border-zinc-800"
+                  : "h-[32%] shrink-0 border-b border-zinc-200 dark:border-zinc-800"
               }`}
             >
-              <div className="relative inline-block">
-                <img
-                  src={`data:image/png;base64,${capture.screenshotBase64}`}
-                  alt="Compact device screen preview"
-                  draggable={false}
-                  className="block max-w-full w-auto h-auto rounded-md shadow-md border border-zinc-300 dark:border-zinc-800 bg-black"
-                  style={{
-                    maxHeight: isWide ? "calc(100vh - 190px)" : "24vh",
-                  }}
-                />
-                <svg
-                  viewBox={`0 0 ${capture.screenWidth} ${capture.screenHeight}`}
-                  preserveAspectRatio="none"
-                  onMouseMove={handleSvgMouseMove}
-                  onMouseLeave={handleSvgMouseLeave}
-                  onClick={handleSvgClick}
-                  className="absolute inset-0 w-full h-full rounded-md cursor-crosshair"
-                >
-                  {hoveredNode && hoveredNode.id !== selectedId && (
-                    <rect
-                      x={hoveredNode.bounds.left}
-                      y={hoveredNode.bounds.top}
-                      width={hoveredNode.bounds.width}
-                      height={hoveredNode.bounds.height}
-                      fill="rgba(6, 182, 212, 0.14)"
-                      stroke="#06b6d4"
-                      strokeWidth={2}
-                      strokeDasharray="6 4"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  )}
-                  {selectedNode && (
-                    <rect
-                      x={selectedNode.bounds.left}
-                      y={selectedNode.bounds.top}
-                      width={selectedNode.bounds.width}
-                      height={selectedNode.bounds.height}
-                      fill="rgba(99, 102, 241, 0.22)"
-                      stroke="#6366f1"
-                      strokeWidth={2.5}
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  )}
-                </svg>
+              {/* Screen vs Wireframe LayoutViewer Toggle */}
+              <div className="shrink-0 w-full flex items-center justify-center">
+                <div className="inline-flex rounded-md bg-zinc-200/70 dark:bg-[#18181b] p-0.5 border border-zinc-300/70 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMode("screen")}
+                    className={`h-5 px-2 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                      previewMode === "screen"
+                        ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                    title="Live screenshot preview with selection overlay"
+                  >
+                    Screen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMode("wireframe")}
+                    className={`h-5 px-2 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                      previewMode === "wireframe"
+                        ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                    title="Classic monitor.bat LayoutViewer wireframe of all drawn views"
+                  >
+                    Wireframe
+                  </button>
+                </div>
               </div>
-              <div className="mt-1.5 text-[9.5px] font-mono text-zinc-500 truncate max-w-full">
+
+              <div className="flex-1 min-h-0 w-full flex items-center justify-center">
+                {previewMode === "screen" ? (
+                  <div className="relative inline-block">
+                    <img
+                      src={`data:image/png;base64,${capture.screenshotBase64}`}
+                      alt="Compact device screen preview"
+                      draggable={false}
+                      className="block max-w-full w-auto h-auto rounded-md shadow-md border border-zinc-300 dark:border-zinc-800 bg-black"
+                      style={{
+                        maxHeight: isWide ? "calc(100vh - 230px)" : "22vh",
+                      }}
+                    />
+                    <svg
+                      viewBox={`0 0 ${capture.screenWidth} ${capture.screenHeight}`}
+                      preserveAspectRatio="none"
+                      onMouseMove={handleSvgMouseMove}
+                      onMouseLeave={handleSvgMouseLeave}
+                      onClick={handleSvgClick}
+                      className="absolute inset-0 w-full h-full rounded-md cursor-crosshair"
+                    >
+                      {hoveredNode && hoveredNode.id !== selectedId && (
+                        <rect
+                          x={hoveredNode.bounds.left}
+                          y={hoveredNode.bounds.top}
+                          width={hoveredNode.bounds.width}
+                          height={hoveredNode.bounds.height}
+                          fill="rgba(6, 182, 212, 0.14)"
+                          stroke="#06b6d4"
+                          strokeWidth={2}
+                          strokeDasharray="6 4"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                      {selectedNode && (
+                        <rect
+                          x={selectedNode.bounds.left}
+                          y={selectedNode.bounds.top}
+                          width={selectedNode.bounds.width}
+                          height={selectedNode.bounds.height}
+                          fill="rgba(99, 102, 241, 0.22)"
+                          stroke="#6366f1"
+                          strokeWidth={2.5}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                    </svg>
+                  </div>
+                ) : (
+                  /* Classic monitor.bat LayoutViewer Wireframe */
+                  <div
+                    className="relative rounded-md shadow-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#050507] overflow-hidden"
+                    style={{
+                      aspectRatio: `${capture.screenWidth} / ${capture.screenHeight}`,
+                      height: isWide ? "min(calc(100vh - 230px), 420px)" : "22vh",
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <svg
+                      viewBox={`0 0 ${capture.screenWidth} ${capture.screenHeight}`}
+                      preserveAspectRatio="none"
+                      onMouseMove={handleSvgMouseMove}
+                      onMouseLeave={handleSvgMouseLeave}
+                      onClick={handleSvgClick}
+                      className="block w-full h-full cursor-crosshair"
+                    >
+                      {allNodes
+                        .filter(
+                          (n) =>
+                            !n.willNotDraw &&
+                            n.visibility !== "GONE" &&
+                            n.bounds.width > 0 &&
+                            n.bounds.height > 0
+                        )
+                        .map((n) => (
+                          <rect
+                            key={n.id}
+                            x={n.bounds.left}
+                            y={n.bounds.top}
+                            width={n.bounds.width}
+                            height={n.bounds.height}
+                            fill="none"
+                            stroke="rgba(148, 163, 184, 0.65)"
+                            strokeWidth={1}
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        ))}
+                      {hoveredNode && hoveredNode.id !== selectedId && (
+                        <rect
+                          x={hoveredNode.bounds.left}
+                          y={hoveredNode.bounds.top}
+                          width={hoveredNode.bounds.width}
+                          height={hoveredNode.bounds.height}
+                          fill="rgba(6, 182, 212, 0.16)"
+                          stroke="#06b6d4"
+                          strokeWidth={1.75}
+                          strokeDasharray="5 3"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                      {selectedNode && (
+                        <rect
+                          x={selectedNode.bounds.left}
+                          y={selectedNode.bounds.top}
+                          width={selectedNode.bounds.width}
+                          height={selectedNode.bounds.height}
+                          fill="rgba(99, 102, 241, 0.28)"
+                          stroke="#6366f1"
+                          strokeWidth={2.5}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                    </svg>
+                  </div>
+                )}
+              </div>
+
+              <div className="shrink-0 text-[9.5px] font-mono text-zinc-500 truncate max-w-full">
                 {capture.activePackage || "Screen Preview"}
               </div>
             </div>
@@ -1585,6 +1859,205 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
         )}
       </div>
       )}
+
+      {/* Inline CaptureDisplay Modal (monitor.bat Display View) */}
+      {captureDisplayModal && (() => {
+        const { node, base64Png } = captureDisplayModal;
+        const W = Math.max(1, node.bounds.width);
+        const H = Math.max(1, node.bounds.height);
+        const [rawPL, rawPT, rawPR, rawPB] = node.padding ?? [0, 0, 0, 0];
+        const [rawML, rawMT, rawMR, rawMB] = node.margin ?? [0, 0, 0, 0];
+        const mL = showExtras ? Math.max(0, rawML) : 0;
+        const mT = showExtras ? Math.max(0, rawMT) : 0;
+        const mR = showExtras ? Math.max(0, rawMR) : 0;
+        const mB = showExtras ? Math.max(0, rawMB) : 0;
+        const pL = Math.max(0, rawPL);
+        const pT = Math.max(0, rawPT);
+        const pR = Math.max(0, rawPR);
+        const pB = Math.max(0, rawPB);
+        const totalW = W + mL + mR;
+        const totalH = H + mT + mB;
+        const hasMargin =
+          node.margin != null && (rawML > 0 || rawMT > 0 || rawMR > 0 || rawMB > 0);
+        const hasPadding = pL > 0 || pT > 0 || pR > 0 || pB > 0;
+        const hasBaseline = typeof node.baseline === "number" && node.baseline >= 0;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+            onClick={() => setCaptureDisplayModal(null)}
+          >
+            <div
+              className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Modal Header */}
+              <div className="shrink-0 px-3.5 py-2.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5 truncate">
+                    <Image className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    <span className="truncate">{node.shortClass}</span>
+                    {node.viewHash && (
+                      <span className="text-[10.5px] font-mono text-zinc-400">
+                        @{node.viewHash}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-500 truncate">
+                    {W}×{H} px{node.resourceId ? ` · ${shortResourceId(node.resourceId)}` : ""}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCaptureDisplayModal(null)}
+                  className="h-7 w-7 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center justify-center cursor-pointer shrink-0"
+                  title="Close CaptureDisplay"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Controls Bar: On White / On Black + Show Extras */}
+              <div className="shrink-0 px-3.5 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#141418] flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-md bg-zinc-200/70 dark:bg-[#18181b] p-0.5 border border-zinc-300/70 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => setDisplayBg("white")}
+                    className={`h-6 px-2.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      displayBg === "white"
+                        ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    On White
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDisplayBg("black")}
+                    className={`h-6 px-2.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      displayBg === "black"
+                        ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    On Black
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showExtras}
+                    onChange={(e) => setShowExtras(e.target.checked)}
+                    className="rounded border-zinc-300 dark:border-zinc-700 accent-indigo-500 cursor-pointer"
+                  />
+                  <span>Show Extras (Padding / Margin / Baseline)</span>
+                </label>
+              </div>
+
+              {/* Isolated View Preview Stage */}
+              <div
+                className={`flex-1 min-h-[240px] overflow-auto flex items-center justify-center p-6 ${
+                  displayBg === "white" ? "bg-white" : "bg-black"
+                }`}
+              >
+                <svg
+                  viewBox={`0 0 ${totalW} ${totalH}`}
+                  className="block max-w-full max-h-[54vh] shadow-lg"
+                  style={{
+                    width: `min(100%, ${Math.max(160, totalW)}px)`,
+                    height: "auto",
+                    aspectRatio: `${totalW} / ${totalH}`,
+                  }}
+                >
+                  {/* Margin outer rect (amber) */}
+                  {showExtras && hasMargin && (
+                    <rect
+                      x={0}
+                      y={0}
+                      width={totalW}
+                      height={totalH}
+                      fill="rgba(245, 158, 11, 0.16)"
+                      stroke="#f59e0b"
+                      strokeWidth={1.5}
+                      strokeDasharray="4 3"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+
+                  {/* Captured View Bitmap */}
+                  <image
+                    href={`data:image/png;base64,${base64Png}`}
+                    x={mL}
+                    y={mT}
+                    width={W}
+                    height={H}
+                    preserveAspectRatio="none"
+                  />
+
+                  {/* View Border when extras shown */}
+                  {showExtras && (
+                    <rect
+                      x={mL}
+                      y={mT}
+                      width={W}
+                      height={H}
+                      fill="none"
+                      stroke={hasMargin ? "rgba(245, 158, 11, 0.65)" : "rgba(148, 163, 184, 0.5)"}
+                      strokeWidth={1}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+
+                  {/* Padding inner rect (emerald dashed) */}
+                  {showExtras && hasPadding && (
+                    <rect
+                      x={mL + pL}
+                      y={mT + pT}
+                      width={Math.max(0, W - pL - pR)}
+                      height={Math.max(0, H - pT - pB)}
+                      fill="none"
+                      stroke="#10b981"
+                      strokeWidth={1.75}
+                      strokeDasharray="5 3"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+
+                  {/* Baseline horizontal line (rose) */}
+                  {showExtras && hasBaseline && (
+                    <line
+                      x1={mL}
+                      y1={mT + (node.baseline as number)}
+                      x2={mL + W}
+                      y2={mT + (node.baseline as number)}
+                      stroke="#f43f5e"
+                      strokeWidth={1.5}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+                </svg>
+              </div>
+
+              {/* Extras Legend Footer */}
+              <div className="shrink-0 px-3.5 py-2 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#141418] flex flex-wrap items-center gap-3 text-[10.5px] font-mono text-zinc-600 dark:text-zinc-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs border border-dashed border-emerald-500 bg-emerald-500/15" />
+                  Padding: [{pL}, {pT}, {pR}, {pB}]
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs border border-amber-500 bg-amber-500/20" />
+                  Margin: {node.margin ? `[${rawML}, ${rawMT}, ${rawMR}, ${rawMB}]` : "none"}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-0.5 bg-rose-500" />
+                  Baseline: {hasBaseline ? `${node.baseline} px` : "none"}
+                </span>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Floating Hover Tooltip */}
       {hoverTooltip && (

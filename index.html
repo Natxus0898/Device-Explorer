@@ -1,11 +1,25 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" style="background:#09090b">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Device Explorer</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("de.theme");
+          if (t === "light") {
+            document.documentElement.classList.remove("dark");
+            document.documentElement.style.background = "#fafafa";
+          } else {
+            document.documentElement.classList.add("dark");
+            document.documentElement.style.background = "#09090b";
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-indigo-500/30 overflow-hidden">
+  <body class="bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-indigo-500/30 overflow-hidden">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

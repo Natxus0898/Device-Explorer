@@ -338,12 +338,54 @@ function createTab(initialPath: string): TabState {
   };
 }
 
+interface PersistedWorkspace {
+  rightDock?: RightDockMode;
+  dockFullWidth?: boolean;
+  sidebarOpen?: boolean;
+  tabsBySerial?: Record<string, { paths: string[]; activeIndex: number }>;
+}
+
+const WORKSPACE_STORAGE_KEY = "de.workspace.v1";
+
+function loadPersistedWorkspace(): PersistedWorkspace {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as PersistedWorkspace;
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedWorkspace(patch: Partial<PersistedWorkspace>) {
+  try {
+    const cur = loadPersistedWorkspace();
+    const next: PersistedWorkspace = {
+      ...cur,
+      ...patch,
+      tabsBySerial: patch.tabsBySerial
+        ? { ...(cur.tabsBySerial ?? {}), ...patch.tabsBySerial }
+        : cur.tabsBySerial,
+    };
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
 function applyTheme(theme: "dark" | "light") {
   const root = document.documentElement;
   if (theme === "dark") {
     root.classList.add("dark");
+    root.style.background = "#09090b";
   } else {
     root.classList.remove("dark");
+    root.style.background = "#fafafa";
+  }
+  try {
+    localStorage.setItem("de.theme", theme);
+  } catch {
+    // ignore
   }
 }
 
@@ -383,7 +425,10 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   },
   tasks: {},
   taskPanelContext: {},
-  rightDock: null,
+  rightDock: (() => {
+    const saved = loadPersistedWorkspace().rightDock;
+    return saved === "preview" ? null : saved ?? null;
+  })(),
   dockWidth: (() => {
     try {
       const saved = Number(localStorage.getItem("de.dockWidth"));
@@ -392,7 +437,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       return 460;
     }
   })(),
-  dockFullWidth: false,
+  dockFullWidth: Boolean(loadPersistedWorkspace().dockFullWidth),
   previewTarget: null,
   toasts: [],
   closedTabs: [],
@@ -448,7 +493,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
 
       const online = devices.filter((d) => d.state === "device");
       if (online.length > 0 && get().panels.length === 0) {
-        get().addPanel(online[0].serial, settings.defaultPath || DEFAULT_PATH);
+        get().addPanel(online[0].serial);
       }
     } catch (err) {
       get().addToast("error", `Failed to initialize: ${String(err)}`);
@@ -463,10 +508,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           set({ devices });
           const online = devices.filter((d) => d.state === "device");
           if (prevPanels.length === 0 && online.length > 0) {
-            get().addPanel(
-              online[0].serial,
-              get().settings.defaultPath || DEFAULT_PATH
-            );
+            get().addPanel(online[0].serial);
           }
         })
         .catch(() => {});
@@ -519,16 +561,24 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   },
 
   addPanel: (serial, initialPath) => {
-    const startPath = initialPath || get().settings.defaultPath || DEFAULT_PATH;
-    const tab = createTab(startPath);
+    const ws = loadPersistedWorkspace();
+    const savedTabs = !initialPath ? ws.tabsBySerial?.[serial] : undefined;
+    const defaultStart = initialPath || get().settings.defaultPath || DEFAULT_PATH;
+    const paths =
+      savedTabs && savedTabs.paths.length > 0 ? savedTabs.paths : [defaultStart];
+    const tabs = paths.map((p) => createTab(p));
+    const activeIdx = savedTabs
+      ? Math.max(0, Math.min(tabs.length - 1, savedTabs.activeIndex))
+      : 0;
+    const activeTab = tabs[activeIdx];
     const panelId = uid("panel");
     const newPanel: PanelState = {
       id: panelId,
       serial,
       useRoot: false,
-      sidebarOpen: true,
-      tabs: [tab],
-      activeTabId: tab.id,
+      sidebarOpen: ws.sidebarOpen ?? true,
+      tabs,
+      activeTabId: activeTab.id,
     };
 
     set((s) => {
@@ -543,10 +593,12 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       };
     });
 
-    void get().navigateTab(panelId, tab.id, startPath, {
-      pushHistory: false,
-      bypassCache: false,
-    });
+    for (const t of tabs) {
+      void get().navigateTab(panelId, t.id, t.path, {
+        pushHistory: false,
+        bypassCache: false,
+      });
+    }
   },
 
   closePanel: (panelId) => {
@@ -1413,9 +1465,17 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   },
 
   setRightDock: (dock) => {
-    set((s) => ({
-      rightDock: s.rightDock === dock ? null : dock,
-    }));
+    set((s) => {
+      const next = s.rightDock === dock ? null : dock;
+      savePersistedWorkspace({
+        rightDock: next === "preview" ? null : next,
+        ...(next === null ? { dockFullWidth: false } : {}),
+      });
+      return {
+        rightDock: next,
+        ...(next === null ? { dockFullWidth: false } : {}),
+      };
+    });
   },
 
   openPreview: (target) => {
@@ -1486,7 +1546,10 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     }
     set({ dockWidth: clamped });
   },
-  setDockFullWidth: (full) => set({ dockFullWidth: full }),
+  setDockFullWidth: (full) => {
+    savePersistedWorkspace({ dockFullWidth: full });
+    set({ dockFullWidth: full });
+  },
   setDeviceChooserOpen: (open) => set({ deviceChooserOpen: open }),
   setPermissionLintOpen: (open) => set({ permissionLintOpen: open }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
@@ -1509,6 +1572,33 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     set((s) => ({ focusFilterTick: s.focusFilterTick + 1 })),
   triggerFocusPath: () => set((s) => ({ focusPathTick: s.focusPathTick + 1 })),
 }));
+
+// Automatically persist open tabs per device & sidebar state across restarts
+let persistTimer: number | null = null;
+useExplorerStore.subscribe((state, prev) => {
+  if (state.panels === prev.panels || state.panels.length === 0) return;
+  if (persistTimer !== null) window.clearTimeout(persistTimer);
+  persistTimer = window.setTimeout(() => {
+    const tabsBySerial: Record<string, { paths: string[]; activeIndex: number }> = {};
+    for (const p of useExplorerStore.getState().panels) {
+      const paths = p.tabs.map((t) => t.path).filter(Boolean);
+      if (paths.length > 0) {
+        const activeIdx = Math.max(
+          0,
+          p.tabs.findIndex((t) => t.id === p.activeTabId)
+        );
+        tabsBySerial[p.serial] = { paths, activeIndex: activeIdx };
+      }
+    }
+    const singlePanel = useExplorerStore.getState().panels.length === 1;
+    savePersistedWorkspace({
+      tabsBySerial,
+      ...(singlePanel
+        ? { sidebarOpen: useExplorerStore.getState().panels[0].sidebarOpen }
+        : {}),
+    });
+  }, 300);
+});
 
 export function buildUploadPlan(
   conflicts: ConflictItem[],

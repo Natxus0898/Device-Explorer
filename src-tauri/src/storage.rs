@@ -3,7 +3,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{AppSettings, BookmarkData};
+use crate::models::{AppSettings, BookmarkData, WindowState};
 
 fn config_dir() -> AppResult<PathBuf> {
     let base = dirs::config_dir()
@@ -56,4 +56,18 @@ pub fn load_settings() -> AppResult<AppSettings> {
 pub fn save_settings(settings: &AppSettings) -> AppResult<()> {
     let path = config_dir()?.join("settings.json");
     write_json_atomic(&path, settings)
+}
+
+pub fn load_window_state() -> Option<WindowState> {
+    let path = config_dir().ok()?.join("window_state.json");
+    if !path.exists() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<WindowState>(&content).ok()
+}
+
+pub fn save_window_state(state: &WindowState) -> AppResult<()> {
+    let path = config_dir()?.join("window_state.json");
+    write_json_atomic(&path, state)
 }

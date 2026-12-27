@@ -332,6 +332,56 @@ export const api = {
       packageName,
     }),
 
+  ddmsDumpHierarchy: (serial: string, pid: number, viewRoot: string) =>
+    invoke<LayoutCaptureResponse>("ddms_dump_hierarchy", {
+      serial,
+      pid,
+      viewRoot,
+    }),
+
+  ddmsProfileView: (
+    serial: string,
+    pid: number,
+    viewRoot: string,
+    viewNode: string,
+    rootNode: import("../types").LayoutNode
+  ) =>
+    invoke<import("../types").LayoutNode>("ddms_profile_view", {
+      serial,
+      pid,
+      viewRoot,
+      viewNode,
+      rootNode,
+    }),
+
+  ddmsCaptureView: (
+    serial: string,
+    pid: number,
+    viewRoot: string,
+    viewNode: string
+  ) =>
+    invoke<string>("ddms_capture_view", {
+      serial,
+      pid,
+      viewRoot,
+      viewNode,
+    }),
+
+  ddmsViewAction: (
+    serial: string,
+    pid: number,
+    viewRoot: string,
+    viewNode: string,
+    action: "invalidate" | "request_layout" | "dump_displaylist"
+  ) =>
+    invoke<void>("ddms_view_action", {
+      serial,
+      pid,
+      viewRoot,
+      viewNode,
+      action,
+    }),
+
   exportTextFile: (content: string, localPath: string) =>
     invoke<void>("export_text_file", { content, localPath }),
 
