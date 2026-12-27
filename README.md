@@ -25,24 +25,38 @@
 
 <p align="center">
   <img src="assets/demo.gif" alt="Device Explorer 15-Second Demo — File Explorer, Live Mirror & DDMS Layout Inspector" width="100%" />
+  <br />
+  <sub><em>15-second walkthrough: Sub-25ms TCP file browsing → Live Screen Mirroring → Command Palette (Ctrl+K) → Authentic DDMS Hierarchy Viewer</em></sub>
 </p>
 
-<details>
-  <summary><strong>📸 View 3-Slide Feature Gallery (Workspace • DDMS Tree Inspector • Live Mirror + Command Palette)</strong></summary>
-  <br />
-  <p align="center">
-    <img src="assets/slide-1-workspace.png" alt="Main Workspace + Device Dashboard" width="100%" /><br />
-    <em>Main Workspace — Sub-25ms binary TCP file explorer with live Device Dashboard</em>
-  </p>
-  <p align="center">
-    <img src="assets/slide-2-ddms-layout.png" alt="DDMS Hierarchy Viewer + Layout Inspector" width="100%" /><br />
-    <em>Authentic DDMS Hierarchy Viewer (monitor.bat protocol) — Interactive Tree Graph, Traffic-Light [M][L][D] Profiling & Attributes</em>
-  </p>
-  <p align="center">
-    <img src="assets/slide-3-mirror-palette.png" alt="Live Screen Mirroring + Command Palette" width="100%" /><br />
-    <em>Live Screen Mirroring side-by-side with the Ctrl+K Command Palette</em>
-  </p>
-</details>
+---
+
+## 📸 Visual Tour
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/slide-1-workspace.png" alt="Main Workspace + Device Dashboard" width="100%" />
+      <br />
+      <strong>Main Workspace &amp; Live Dashboard</strong><br />
+      <sub>Virtualized file explorer (24ms TCP <code>sync:LIST</code>) paired with single-round-trip Battery, RAM &amp; Storage telemetry.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/slide-3-mirror-palette.png" alt="Live Screen Mirroring + Command Palette" width="100%" />
+      <br />
+      <strong>Live Screen Mirror &amp; Command Palette</strong><br />
+      <sub>Low-lag H.264 mirroring with direct touch/swipe forwarding alongside the keyboard-first <code>Ctrl+K</code> launcher.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="assets/slide-2-ddms-layout.png" alt="Authentic DDMS Hierarchy Viewer + Layout Inspector" width="100%" />
+      <br />
+      <strong>Authentic DDMS Hierarchy Viewer (<code>monitor.bat</code> JDWP ViewDebug Protocol)</strong><br />
+      <sub>Interactive pan/zoom tree graph, sibling-relative <strong>Measure / Layout / Draw</strong> traffic-light dots, Screen &amp; Wireframe preview, minimap, and categorized View Properties.</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -77,9 +91,10 @@ Most third-party ADB explorers on Windows shell out to a brand-new `adb.exe` sub
 - **Hardware-Accelerated Live Stream**: Streams H.264 video directly from the device with crisp framing and responsive touch/key injection.
 - **Instant Screenshots & Controls**: Capture lossless PNGs or interact with your physical device without taking your hands off the keyboard.
 
-### 🧩 Android Studio-Grade Layout Inspector
-- **Live UI Hierarchy Tree**: Captures and parses the active window's `uiautomator` view hierarchy with full node attributes (`resource-id`, `class`, `bounds`, `text`, `content-desc`, flags).
-- **Interactive Bounding-Box Overlay**: Click any element on the device preview to highlight its exact node in the tree — or select a node to inspect dimensions, margins, and view properties.
+### 🧩 Authentic DDMS Hierarchy Viewer & Layout Inspector
+- **Real `monitor.bat` JDWP ViewDebug Protocol**: Speaks binary JDWP/DDM (`track-jdwp` → `VULW` / `VURT` / `VUOP`) over TCP for debuggable apps, with automatic `dumpsys` and `uiautomator` fallback for release/system apps.
+- **Interactive Visual Tree Graph**: Left-to-right pan/zoom node-link canvas with cubic Bézier connectors, floating minimap, sibling-relative **Measure / Layout / Draw** traffic-light performance dots, and live actions (**Profile Nodes**, **Display View** with Padding/Margin/Baseline overlays, **Invalidate**, **Request Layout**, **Dump Display List**).
+- **Categorized Properties & Wireframe Preview**: Collapsible `PropertyViewer` categories (`layout`, `measurement`, `drawing`, `padding`, `text`, `focus`, `scrolling`), interactive Screen & Wireframe (`LayoutViewer`) overlay, and XML/JSON export.
 
 ### 📦 Package Manager
 - **Full App Inventory**: Browse User and System packages with instant search, version info, APK path, and permissions.
@@ -100,8 +115,9 @@ Most third-party ADB explorers on Windows shell out to a brand-new `adb.exe` sub
 - **Effortless Wi-Fi Pairing**: Connect over `adb tcpip 5555` or Android 11+ wireless pairing (`ip:port` + pairing code) straight from the UI.
 - **Quick Device Controls**: Volume, power, navigation keys, screen awake toggle, reboot (`system` / `recovery` / `bootloader`), and dark/light theme.
 
-### ⌘ Command Palette (`Ctrl+K`)
+### ⌘ Command Palette (`Ctrl+K`) & Session Persistence
 - **Keyboard-First Workflow**: Press `Ctrl+K` anywhere to jump to panels, trigger device actions, switch dock views, connect wireless devices, or run power commands in milliseconds.
+- **Zero-Flash Startup & Full State Remembrance**: Automatically remembers your window position, size, maximized state, open tabs per device, sidebar, active dock, and theme across restarts.
 
 ---
 
@@ -117,7 +133,7 @@ flowchart LR
 
     subgraph Core["Native Backend — Rust + Tauri v2 (Tokio Async)"]
         T[Tauri IPC Commands & Event Streams]
-        P[Direct ADB TCP Client<br/>protocol.rs · sync.rs · shell.rs · devtools.rs · apk.rs]
+        P[Direct ADB TCP Client<br/>protocol.rs · sync.rs · ddms.rs · mirror.rs · layout.rs · shell.rs]
         Q[Async Task Manager<br/>Progress · Cancel · Device-to-Device Stream]
         T --> P
         T --> Q
@@ -125,7 +141,7 @@ flowchart LR
     end
 
     subgraph ADB["Local ADB Daemon — 127.0.0.1:5037"]
-        D[(adbd Server<br/>host:track-devices-l · sync: · shell:)]
+        D[(adbd Server<br/>track-devices-l · sync: · jdwp: · exec: · shell:)]
     end
 
     subgraph Devices["Connected Android Devices"]
