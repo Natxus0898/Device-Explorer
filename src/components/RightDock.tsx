@@ -440,6 +440,8 @@ const SearchDockView: React.FC = () => {
 };
 
 /* ---------------- DASHBOARD VIEW ---------------- */
+const dashboardCache = new Map<string, DashboardInfo>();
+
 const DashboardDockView: React.FC = () => {
   const panels = useExplorerStore((s) => s.panels);
   const activePanelId = useExplorerStore((s) => s.activePanelId);
@@ -450,16 +452,19 @@ const DashboardDockView: React.FC = () => {
     devices.find((d) => d.state === "device")?.serial ||
     "";
 
-  const [info, setInfo] = useState<DashboardInfo | null>(null);
+  const [info, setInfo] = useState<DashboardInfo | null>(() =>
+    serial ? dashboardCache.get(serial) ?? null : null
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchDashboard = async () => {
+  const fetchDashboard = async (showSpinner = true) => {
     if (!serial) return;
-    setLoading(true);
+    if (showSpinner) setLoading(true);
     setError(null);
     try {
       const res = await api.getDashboardInfo(serial);
+      dashboardCache.set(serial, res);
       setInfo(res);
     } catch (err) {
       setError(String(err));
@@ -469,7 +474,14 @@ const DashboardDockView: React.FC = () => {
   };
 
   useEffect(() => {
-    void fetchDashboard();
+    const cached = serial ? dashboardCache.get(serial) ?? null : null;
+    if (cached) {
+      setInfo(cached);
+      void fetchDashboard(false);
+    } else {
+      setInfo(null);
+      void fetchDashboard(true);
+    }
   }, [serial]);
 
   if (!serial) {

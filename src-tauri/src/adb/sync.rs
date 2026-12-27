@@ -349,7 +349,12 @@ where
         .unwrap_or_else(current_unix_u32);
 
     let mut stream = open_sync_stream(serial).await?;
-    let send_spec = format!("{},{}", remote_path, mode);
+    let send_mode = if mode & S_IFMT == 0 {
+        S_IFREG | (mode & 0o7777)
+    } else {
+        mode
+    };
+    let send_spec = format!("{},{}", remote_path, send_mode);
     send_sync_req(&mut stream, b"SEND", &send_spec).await?;
 
     let mut buf = vec![0u8; SYNC_DATA_MAX];
@@ -507,7 +512,12 @@ where
 /// Binary `sync:SEND` directly from in-memory bytes (used for inline file editing, zero temp files).
 pub async fn push_bytes_sync(serial: &str, data: &[u8], remote_path: &str, mode: u32) -> AppResult<()> {
     let mut stream = open_sync_stream(serial).await?;
-    let send_spec = format!("{},{}", remote_path, mode);
+    let send_mode = if mode & S_IFMT == 0 {
+        S_IFREG | (mode & 0o7777)
+    } else {
+        mode
+    };
+    let send_spec = format!("{},{}", remote_path, send_mode);
     send_sync_req(&mut stream, b"SEND", &send_spec).await?;
 
     let mut hdr = [0u8; 8];

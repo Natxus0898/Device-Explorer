@@ -55,6 +55,9 @@ export const ActivityRail: React.FC = () => {
       setDockFullWidth(false);
     } else {
       setRightDock(id);
+      if (id === "layout") {
+        setDockFullWidth(true);
+      }
     }
   };
 

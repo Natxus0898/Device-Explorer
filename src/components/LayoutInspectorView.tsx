@@ -119,6 +119,8 @@ const STATE_PILLS: Array<{ key: keyof LayoutNode; label: string }> = [
   { key: "password", label: "password" },
 ];
 
+const layoutCaptureCache = new Map<string, LayoutCaptureResponse>();
+
 export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   serial: propSerial,
 }) => {
@@ -153,18 +155,32 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
 
   const serial = propSerial ?? selectedSerial;
 
-  // Capture state
-  const [capture, setCapture] = useState<LayoutCaptureResponse | null>(null);
+  // Capture state (instant restore from cache per serial)
+  const [capture, setCapture] = useState<LayoutCaptureResponse | null>(() =>
+    serial ? layoutCaptureCache.get(serial) ?? null : null
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Selection & hover state
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    serial ? layoutCaptureCache.get(serial)?.root.id ?? null : null
+  );
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoverTooltip, setHoverTooltip] = useState<HoverTooltipState | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
+    const cached = serial ? layoutCaptureCache.get(serial) : null;
+    const set = new Set<string>();
+    if (cached) {
+      for (const n of flattenNodes(cached.root)) {
+        if (n.depth <= 5 && n.children.length > 0) set.add(n.id);
+      }
+    }
+    return set;
+  });
   const [searchQuery, setSearchQuery] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [hierarchyMode, setHierarchyMode] = useState<"tree" | "sequential">("tree");
 
   // View toggles
   const [showAllBounds, setShowAllBounds] = useState(true);
@@ -249,14 +265,15 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     setError(null);
     try {
       const res = await api.captureLayoutHierarchy(serial);
+      layoutCaptureCache.set(serial, res);
       setCapture(res);
       setSelectedId(res.root.id);
       setHoveredId(null);
       setHoverTooltip(null);
-      // Auto-expand top 3 levels for immediate clarity
+      // Auto-expand top 6 levels so the full component hierarchy is immediately visible
       const initialExpanded = new Set<string>();
       const walk = (n: LayoutNode) => {
-        if (n.depth <= 2 && n.children.length > 0) {
+        if (n.depth <= 5 && n.children.length > 0) {
           initialExpanded.add(n.id);
         }
         for (const c of n.children) walk(c);
@@ -496,95 +513,171 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
         : "bg-zinc-100 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
     }`;
 
-  const renderTreePane = () => (
+  const nodeSeqMap = useMemo(() => {
+    const map = new Map<string, number>();
+    allNodes.forEach((n, i) => map.set(n.id, i + 1));
+    return map;
+  }, [allNodes]);
+
+  const sequentialRows = useMemo(() => {
+    if (!capture) return [];
+    return allNodes
+      .filter((n) => !normalizedQuery || matchesQuery(n, normalizedQuery))
+      .map((node) => ({
+        node,
+        hasChildren: node.children.length > 0,
+        isMatch: normalizedQuery ? matchesQuery(node, normalizedQuery) : false,
+      }));
+  }, [capture, allNodes, normalizedQuery]);
+
+  const renderTreePane = () => {
+    const rowsToRender =
+      hierarchyMode === "sequential" ? sequentialRows : visibleTreeRows;
+    return (
     <div className="h-full flex flex-col bg-white dark:bg-[#111114] min-h-0">
-      {/* Tree Search Header */}
-      <div className="shrink-0 p-2 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-1.5">
-        <div className="relative flex-1 min-w-0">
-          <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Filter class, @id, text, desc…"
-            className="w-full h-7 pl-7 pr-6 rounded-md text-xs bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-          />
-          {searchQuery && (
+      {/* Tree / Sequential Mode & Search Header */}
+      <div className="shrink-0 p-2 border-b border-zinc-200 dark:border-zinc-800 space-y-1.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="inline-flex rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800">
             <button
               type="button"
-              onClick={() => setSearchQuery("")}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
-              title="Clear search"
+              onClick={() => setHierarchyMode("tree")}
+              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                hierarchyMode === "tree"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
             >
-              <X className="w-3 h-3" />
+              Tree View
             </button>
+            <button
+              type="button"
+              onClick={() => setHierarchyMode("sequential")}
+              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                hierarchyMode === "sequential"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+            >
+              Sequential ({allNodes.length})
+            </button>
+          </div>
+          {hierarchyMode === "tree" && (
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={expandAll}
+                className="h-6 px-1.5 rounded text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                title="Expand all nodes"
+              >
+                Expand All
+              </button>
+              <button
+                type="button"
+                onClick={collapseAll}
+                className="h-6 px-1.5 rounded text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                title="Collapse tree"
+              >
+                Collapse
+              </button>
+            </div>
           )}
         </div>
-        {normalizedQuery && (
-          <span className="shrink-0 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 text-[10px] font-mono">
-            {matchIds.size}
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={expandAll}
-          className="h-7 px-1.5 rounded-md text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-          title="Expand all nodes"
-        >
-          All
-        </button>
-        <button
-          type="button"
-          onClick={collapseAll}
-          className="h-7 px-1.5 rounded-md text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-          title="Collapse tree"
-        >
-          Min
-        </button>
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter class, @id, text, desc…"
+              className="w-full h-7 pl-7 pr-6 rounded-md text-xs bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                title="Clear search"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          {normalizedQuery && (
+            <span className="shrink-0 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 text-[10px] font-mono">
+              {matchIds.size}
+            </span>
+          )}
+        </div>
       </div>
 
-      {/* Tree Rows */}
+      {/* Tree / Sequential Rows */}
       <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto py-1 font-mono text-[11px]">
-        {visibleTreeRows.length === 0 ? (
+        {rowsToRender.length === 0 ? (
           <div className="h-full flex items-center justify-center text-xs text-zinc-400 font-sans p-4">
             {capture ? "No matching nodes" : "Capture a screen to inspect hierarchy"}
           </div>
         ) : (
-          visibleTreeRows.map(({ node, hasChildren, isMatch }) => {
+          rowsToRender.map(({ node, hasChildren, isMatch }) => {
             const isSelected = node.id === selectedId;
             const isHovered = node.id === hoveredId;
             const isExpanded = normalizedQuery ? true : expandedIds.has(node.id);
             const resShort = shortResourceId(node.resourceId);
+            const seqNum = nodeSeqMap.get(node.id) ?? 0;
 
             return (
               <div
                 key={node.id}
-                className={`flex items-center pr-2 transition-colors ${
+                className={`relative flex items-center pr-2 transition-colors ${
                   isSelected
                     ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
                     : isHovered
                     ? "bg-cyan-500/10"
                     : "hover:bg-zinc-100 dark:hover:bg-zinc-800/60"
                 }`}
-                style={{ paddingLeft: `${Math.min(node.depth * 12, 180) + 6}px` }}
+                style={{
+                  paddingLeft:
+                    hierarchyMode === "tree"
+                      ? `${Math.min(node.depth * 14, 210) + 6}px`
+                      : "8px",
+                }}
                 onMouseEnter={() => setHoveredId(node.id)}
                 onMouseLeave={() =>
                   setHoveredId((cur) => (cur === node.id ? null : cur))
                 }
               >
-                <button
-                  type="button"
-                  onClick={() => hasChildren && toggleExpand(node.id)}
-                  className={`w-4 h-6 shrink-0 flex items-center justify-center text-zinc-400 ${
-                    hasChildren ? "hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer" : "opacity-0 pointer-events-none"
-                  }`}
-                >
-                  {isExpanded ? (
-                    <ChevronDown className="w-3 h-3" />
-                  ) : (
-                    <ChevronRight className="w-3 h-3" />
-                  )}
-                </button>
+                {hierarchyMode === "tree" && node.depth > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 bottom-0 border-l border-zinc-200 dark:border-zinc-800"
+                    style={{
+                      left: `${Math.min((node.depth - 1) * 14, 196) + 13}px`,
+                    }}
+                  />
+                )}
+
+                {hierarchyMode === "tree" ? (
+                  <button
+                    type="button"
+                    onClick={() => hasChildren && toggleExpand(node.id)}
+                    className={`w-4 h-6 shrink-0 flex items-center justify-center text-zinc-400 ${
+                      hasChildren
+                        ? "hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                        : "opacity-0 pointer-events-none"
+                    }`}
+                  >
+                    {isExpanded ? (
+                      <ChevronDown className="w-3 h-3" />
+                    ) : (
+                      <ChevronRight className="w-3 h-3" />
+                    )}
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-zinc-400 w-7 shrink-0 tabular-nums">
+                    #{seqNum}
+                  </span>
+                )}
 
                 <button
                   ref={(el) => {
@@ -595,6 +688,16 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                   onClick={() => setSelectedId(node.id)}
                   className="flex-1 min-w-0 h-6 flex items-center gap-1.5 text-left truncate cursor-pointer"
                 >
+                  {hierarchyMode === "tree" ? (
+                    <span className="text-[9.5px] text-zinc-400 dark:text-zinc-500 tabular-nums shrink-0">
+                      #{seqNum}
+                    </span>
+                  ) : (
+                    <span className="px-1 rounded bg-zinc-100 dark:bg-zinc-800 text-[9.5px] text-zinc-500 tabular-nums shrink-0">
+                      L{node.depth}
+                    </span>
+                  )}
+
                   <span
                     className={`font-semibold shrink-0 ${
                       isMatch
@@ -617,9 +720,17 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                     </span>
                   )}
 
+                  {hierarchyMode === "sequential" && (
+                    <span className="text-[9.5px] text-zinc-400 ml-auto tabular-nums shrink-0">
+                      {node.bounds.width}×{node.bounds.height}
+                    </span>
+                  )}
+
                   {node.clickable && (
                     <span
-                      className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-auto"
+                      className={`w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ${
+                        hierarchyMode === "tree" ? "ml-auto" : "ml-1"
+                      }`}
                       title="Clickable"
                     />
                   )}
@@ -630,7 +741,8 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
         )}
       </div>
     </div>
-  );
+    );
+  };
 
   const renderAttributesPane = () => {
     if (!selectedNode) {

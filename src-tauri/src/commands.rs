@@ -28,18 +28,9 @@ async fn list_directory_fast(
         return shell::list_directory_shell(serial, path, use_root).await;
     }
 
+    // Trust native binary `sync:LIST` directly (~25ms) without a redundant `shell ls -la` round-trip.
     match sync::list_directory_sync(serial, path).await {
-        Ok(entries) => {
-            let has_symlinks = entries.iter().any(|e| e.is_symlink);
-            if entries.is_empty() || has_symlinks {
-                match shell::list_directory_shell(serial, path, false).await {
-                    Ok(shell_entries) => Ok(shell_entries),
-                    Err(_) => Ok(entries),
-                }
-            } else {
-                Ok(entries)
-            }
-        }
+        Ok(entries) => Ok(entries),
         Err(_) => shell::list_directory_shell(serial, path, false).await,
     }
 }

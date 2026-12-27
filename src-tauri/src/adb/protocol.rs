@@ -147,7 +147,8 @@ pub async fn open_shell_stream(serial: &str, cmd: &str) -> AppResult<TcpStream> 
 /// when closing a completed `shell:` or `exec:` stream.
 pub async fn read_to_end_graceful(stream: &mut TcpStream) -> AppResult<Vec<u8>> {
     let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 16_384];
+    // Allocate read buffer on the heap so async state machines stay tiny on the stack.
+    let mut chunk = vec![0u8; 16_384];
     loop {
         match stream.read(&mut chunk).await {
             Ok(0) => break,

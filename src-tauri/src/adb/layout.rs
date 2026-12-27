@@ -16,7 +16,7 @@ pub async fn capture_layout_hierarchy(serial: &str) -> AppResult<LayoutCaptureRe
         run_exec_bytes(serial, "screencap -p"),
         run_shell(
             serial,
-            "uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /data/local/tmp/de_layout_dump.xml >/dev/null 2>&1 && cat /data/local/tmp/de_layout_dump.xml && rm -f /data/local/tmp/de_layout_dump.xml)",
+            "(uiautomator dump --compressed /data/local/tmp/de_layout_dump.xml >/dev/null 2>&1 || uiautomator dump /data/local/tmp/de_layout_dump.xml >/dev/null 2>&1) && cat /data/local/tmp/de_layout_dump.xml && rm -f /data/local/tmp/de_layout_dump.xml",
             false,
         ),
         run_shell(

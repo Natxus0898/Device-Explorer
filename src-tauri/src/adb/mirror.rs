@@ -309,7 +309,8 @@ pub async fn run_mirror_stream(
             };
 
             let mut extractor = AnnexBExtractor::new();
-            let mut buf = [0u8; 32_768];
+            // Heap-allocated read buffer keeps the async future small on the stack.
+            let mut buf = vec![0u8; 32_768];
             let mut session_frames: u64 = 0;
 
             loop {
