@@ -695,12 +695,25 @@ fn extract_section<'a>(text: &'a str, start_marker: &str, end_marker: Option<&st
 
 fn parse_df_k(df_sec: &str) -> Vec<StoragePartition> {
     let mut all = Vec::new();
+    let mut pending_fs: Option<String> = None;
     for line in df_sec.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Filesystem") {
+            pending_fs = None;
             continue;
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let joined: String;
+        let effective = if let Some(fs) = pending_fs.take() {
+            joined = format!("{} {}", fs, trimmed);
+            joined.as_str()
+        } else {
+            trimmed
+        };
+        let parts: Vec<&str> = effective.split_whitespace().collect();
+        if parts.len() == 1 {
+            pending_fs = Some(parts[0].to_string());
+            continue;
+        }
         if parts.len() < 6 {
             continue;
         }
@@ -817,10 +830,9 @@ pub async fn run_device_search_stream(
             String::new()
         };
         format!(
-            "find {} {}\\( -type d {}-exec printf 'D|%s\\n' {{}} + \\) -o \\( ! -type d {}-exec printf 'F|%s\\n' {{}} + \\) 2>/dev/null",
+            "find {} {}{}-print 2>/dev/null",
             shell_escape(&root_clean),
             prune,
-            name_filter,
             name_filter
         )
     };
@@ -844,20 +856,23 @@ pub async fn run_device_search_stream(
         }
     };
 
-    let reader = BufReader::new(stream);
-    let mut lines = reader.lines();
+    let mut reader = BufReader::new(stream);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let mut count = 0usize;
     let max_hits = 5000usize;
 
     loop {
+        line_buf.clear();
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 break;
             }
-            next = lines.next_line() => {
+            next = reader.read_until(b'\n', &mut line_buf) => {
                 match next {
-                    Ok(Some(raw)) => {
-                        let line = raw.trim_end_matches('\r').trim();
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let raw = String::from_utf8_lossy(&line_buf);
+                        let line = raw.trim_end_matches(&['\r', '\n'][..]).trim();
                         if line.is_empty() {
                             continue;
                         }
@@ -888,7 +903,6 @@ pub async fn run_device_search_stream(
                             break;
                         }
                     }
-                    Ok(None) => break,
                     Err(e) => {
                         if matches!(
                             e.kind(),
@@ -1096,5 +1110,24 @@ drwxrwxrwx 2 shell shell 4096 2025-01-01 00:00 /data/local/tmp/open_dir
         assert_eq!(hits[0].path, "/system/bin/su");
         assert_eq!(hits.get(1).unwrap().issue_type, LintIssueType::WorldWritableDir);
         assert_eq!(hits.get(2).unwrap().issue_type, LintIssueType::WorldWritableFile);
+    }
+
+    #[test]
+    fn test_parse_df_k_wrapped_lines() {
+        let sample = "\
+Filesystem     1K-blocks     Used Available Use% Mounted on
+/dev/block/platform/soc/1d84000.ufshc/by-name/userdata
+               240000000 60000000 180000000  25% /data
+/dev/fuse       240000000 60000000 180000000  25% /storage/emulated
+";
+        let parts = parse_df_k(sample);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].mount, "/data");
+        assert_eq!(
+            parts[0].filesystem,
+            "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata"
+        );
+        assert_eq!(parts[0].total_bytes, 240_000_000 * 1024);
+        assert_eq!(parts.get(1).unwrap().mount, "/storage/emulated");
     }
 }

@@ -17,13 +17,23 @@ import type {
   PackageDetails,
   PackageInfo,
   ScreenshotResponse,
+  DdmsProcessInfo,
   DeviceCapabilities,
+  GfxInfoSummary,
+  IntentRequest,
+  MdnsServiceInfo,
+  MemInfoSummary,
+  PackagePermission,
+  ProcessMetric,
+  SavedWirelessEndpoint,
   SearchHitEvent,
   ShellCommandResult,
   SnapshotDetail,
   SnapshotMeta,
   TaskProgressEvent,
+  TunnelEntry,
   UploadPlanItem,
+  WirelessStatusEvent,
 } from "../types";
 
 export const api = {
@@ -234,7 +244,124 @@ export const api = {
 
   stopLogcat: (streamId: string) => invoke<void>("stop_logcat", { streamId }),
 
-  clearLogcat: (serial: string) => invoke<void>("clear_logcat", { serial }),
+  clearLogcat: (serial: string, buffer?: string) =>
+    invoke<void>("clear_logcat", { serial, buffer: buffer ?? "main" }),
+
+  getPackagePermissions: (serial: string, packageName: string) =>
+    invoke<PackagePermission[]>("get_package_permissions", {
+      serial,
+      packageName,
+    }),
+
+  setPackagePermission: (
+    serial: string,
+    packageName: string,
+    permission: string,
+    grant: boolean
+  ) =>
+    invoke<void>("set_package_permission", {
+      serial,
+      packageName,
+      permission,
+      grant,
+    }),
+
+  // Wireless ADB Pro (Pair, mDNS, Saved Endpoints, Auto-Reconnect)
+  wirelessAdbPair: (addr: string, pairingCode: string) =>
+    invoke<string>("wireless_adb_pair", { addr, pairingCode }),
+
+  listMdnsServices: () => invoke<MdnsServiceInfo[]>("list_mdns_services"),
+
+  listWirelessEndpoints: () =>
+    invoke<SavedWirelessEndpoint[]>("list_wireless_endpoints"),
+
+  saveWirelessEndpoint: (endpoint: SavedWirelessEndpoint) =>
+    invoke<SavedWirelessEndpoint[]>("save_wireless_endpoint", { endpoint }),
+
+  removeWirelessEndpoint: (addr: string) =>
+    invoke<SavedWirelessEndpoint[]>("remove_wireless_endpoint", { addr }),
+
+  promoteUsbToWifi: (serial: string, port: number) =>
+    invoke<string>("promote_usb_to_wifi", { serial, port }),
+
+  reconnectWirelessEndpoint: (addr: string) =>
+    invoke<string>("reconnect_wireless_endpoint", { addr }),
+
+  // DDMS Process & Window Explorer + Force GC
+  listDdmsProcesses: (serial: string) =>
+    invoke<DdmsProcessInfo[]>("list_ddms_processes", { serial }),
+
+  ddmsDumpHierarchyEx: (
+    serial: string,
+    pid: number,
+    viewRoot: string,
+    includeScreenshot: boolean
+  ) =>
+    invoke<LayoutCaptureResponse>("ddms_dump_hierarchy_ex", {
+      serial,
+      pid,
+      viewRoot,
+      includeScreenshot,
+    }),
+
+  ddmsForceGc: (serial: string, pid: number) =>
+    invoke<void>("ddms_force_gc", { serial, pid }),
+
+  // Port Forwarding & Reverse Tunnels
+  listTunnels: (serial: string) =>
+    invoke<TunnelEntry[]>("list_tunnels", { serial }),
+
+  addTunnel: (
+    serial: string,
+    kind: "forward" | "reverse",
+    local: string,
+    remote: string
+  ) => invoke<void>("add_tunnel", { serial, kind, local, remote }),
+
+  removeTunnel: (
+    serial: string,
+    kind: "forward" | "reverse",
+    spec: string
+  ) => invoke<void>("remove_tunnel", { serial, kind, spec }),
+
+  clearAllTunnels: (serial: string, kind: "forward" | "reverse") =>
+    invoke<void>("clear_all_tunnels", { serial, kind }),
+
+  // Live Process, Memory & Jank Profiler
+  listProcessMetrics: (serial: string) =>
+    invoke<ProcessMetric[]>("list_process_metrics", { serial }),
+
+  getAppMemInfo: (serial: string, packageName: string) =>
+    invoke<MemInfoSummary>("get_app_mem_info", { serial, packageName }),
+
+  getAppGfxInfo: (serial: string, packageName: string, reset?: boolean) =>
+    invoke<GfxInfoSummary>("get_app_gfx_info", {
+      serial,
+      packageName,
+      reset: Boolean(reset),
+    }),
+
+  // Intent, Deep Link & Broadcast Lab
+  sendIntent: (serial: string, req: IntentRequest) =>
+    invoke<string>("send_intent", { serial, req }),
+
+  // Screen Recording (.mp4) & Bugreport / ANR Diagnostics
+  startScreenRecord: (serial: string, maxSize: number, bitRateMbps: number) =>
+    invoke<string>("start_screen_record", { serial, maxSize, bitRateMbps }),
+
+  stopScreenRecord: (recordId: string, localDestPath: string) =>
+    invoke<string>("stop_screen_record", { recordId, localDestPath }),
+
+  captureBugreport: (serial: string, localDestPath: string) =>
+    invoke<string>("capture_bugreport", { serial, localDestPath }),
+
+  pullLatestAnr: (serial: string) =>
+    invoke<string>("pull_latest_anr", { serial }),
+
+  onWirelessStatus: (
+    cb: (ev: WirelessStatusEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<WirelessStatusEvent>("wireless-status", (e) => cb(e.payload)),
 
   listPackages: (
     serial: string,

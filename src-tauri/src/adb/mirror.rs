@@ -220,7 +220,11 @@ impl AnnexBExtractor {
     }
 
     pub fn flush_if_complete(&mut self) -> Vec<H264AccessUnit> {
-        self.flush()
+        if self.buf.len() > 6 {
+            self.flush()
+        } else {
+            Vec::new()
+        }
     }
 
     fn process_nal(&mut self, nal: &[u8], start_code_len: usize) -> Option<H264AccessUnit> {
@@ -579,7 +583,7 @@ pub async fn run_mirror_stream_channel(
                 let read_res = if extractor.has_pending() {
                     tokio::select! {
                         _ = cancel_token.cancelled() => break,
-                        timed = tokio::time::timeout(Duration::from_millis(6), stream.read(&mut buf)) => {
+                        timed = tokio::time::timeout(Duration::from_millis(22), stream.read(&mut buf)) => {
                             match timed {
                                 Ok(r) => Some(r),
                                 Err(_) => None,
@@ -595,7 +599,7 @@ pub async fn run_mirror_stream_channel(
 
                 match read_res {
                     None => {
-                        // 6 ms idle timeout with buffered NAL: flush immediately so last frame never stalls
+                        // 22 ms idle timeout with buffered NAL: flush without slicing mid-NAL on jitter
                         for au in extractor.flush_if_complete() {
                             session_frames += 1;
                             total_h264_frames += 1;

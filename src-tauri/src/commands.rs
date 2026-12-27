@@ -8,13 +8,17 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::adb::{apk, ddms, devices, devtools, layout, mirror, shell, snapshot, sync};
+use crate::adb::{
+    apk, capture, ddms, devices, devtools, layout, mirror, profiler, shell, snapshot, sync, tunnels,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ActiveAppWindow, AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo,
-    DeviceCapabilities, DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse,
-    LayoutCaptureResponse, LayoutNode, LintHit, ListDirResponse, PackageDetails, PackageInfo,
-    ScreenshotResponse, ShellCommandResult, SnapshotDetail, SnapshotMeta, UploadPlanItem,
+    DdmsProcessInfo, DeviceCapabilities, DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind,
+    FilePreviewResponse, GfxInfoSummary, IntentRequest, LayoutCaptureResponse, LayoutNode, LintHit,
+    ListDirResponse, MdnsServiceInfo, MemInfoSummary, PackageDetails, PackageInfo,
+    PackagePermission, ProcessMetric, SavedWirelessEndpoint, ScreenshotResponse,
+    ShellCommandResult, SnapshotDetail, SnapshotMeta, TunnelEntry, UploadPlanItem,
 };
 use crate::storage;
 use crate::tasks::{ProgressReporter, TaskManager};
@@ -754,7 +758,17 @@ pub async fn open_on_host(
     tokio::fs::create_dir_all(&open_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let local_path = open_dir.join(file_name);
+    let serial_safe: String = serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let unique_name = format!(
+        "{}_{}_{}",
+        serial_safe,
+        &Uuid::new_v4().simple().to_string()[..6],
+        file_name
+    );
+    let local_path = open_dir.join(unique_name);
 
     let token = CancellationToken::new();
     sync::pull_file_sync(&serial, &remote_path, &local_path, &token, |_| {})
@@ -769,13 +783,40 @@ pub async fn open_on_host(
     Ok(local_str)
 }
 
+async fn pull_preview_bytes(
+    serial: &str,
+    remote_path: &str,
+    max_bytes: usize,
+    use_root: bool,
+) -> AppResult<(Vec<u8>, bool)> {
+    match sync::pull_bytes_sync(serial, remote_path, max_bytes).await {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            if !use_root {
+                return Err(err);
+            }
+            let cmd = format!(
+                "head -c {} -- {}",
+                max_bytes + 1,
+                shell::shell_escape(remote_path)
+            );
+            let out = shell::run_shell(serial, &cmd, true).await?;
+            let mut bytes = out.into_bytes();
+            let truncated = bytes.len() > max_bytes;
+            if truncated {
+                bytes.truncate(max_bytes);
+            }
+            Ok((bytes, truncated))
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn preview_file(
     serial: String,
     remote_path: String,
     use_root: bool,
 ) -> Result<FilePreviewResponse, String> {
-    let _ = use_root;
     let ext = remote_path
         .rsplit('.')
         .next()
@@ -791,9 +832,10 @@ pub async fn preview_file(
 
     if let Some(mime) = image_mime_for_ext(&ext) {
         let max_image_bytes = 10 * 1024 * 1024;
-        let (bytes, truncated) = sync::pull_bytes_sync(&serial, &remote_path, max_image_bytes)
-            .await
-            .map_err(String::from)?;
+        let (bytes, truncated) =
+            pull_preview_bytes(&serial, &remote_path, max_image_bytes, use_root)
+                .await
+                .map_err(String::from)?;
         let size = stat_size.max(bytes.len() as u64);
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         return Ok(FilePreviewResponse {
@@ -806,7 +848,7 @@ pub async fn preview_file(
     }
 
     let max_text_bytes = 512 * 1024;
-    let (bytes, truncated) = sync::pull_bytes_sync(&serial, &remote_path, max_text_bytes)
+    let (bytes, truncated) = pull_preview_bytes(&serial, &remote_path, max_text_bytes, use_root)
         .await
         .map_err(String::from)?;
     let size = stat_size.max(bytes.len() as u64);
@@ -1078,8 +1120,10 @@ pub async fn stop_logcat(
 }
 
 #[tauri::command]
-pub async fn clear_logcat(serial: String) -> Result<(), String> {
-    devtools::clear_logcat(&serial).await.map_err(Into::into)
+pub async fn clear_logcat(serial: String, buffer: Option<String>) -> Result<(), String> {
+    devtools::clear_logcat(&serial, buffer.as_deref().unwrap_or("main"))
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -1439,4 +1483,215 @@ pub async fn get_device_capabilities(serial: String) -> Result<DeviceCapabilitie
     snapshot::get_device_capabilities(&serial)
         .await
         .map_err(Into::into)
+}
+
+// --- Permissions, Wireless ADB Pro, DDMS Pro, Tunnels, Profiler, Intent & Capture Commands ---
+
+#[tauri::command]
+pub async fn get_package_permissions(
+    serial: String,
+    package_name: String,
+) -> Result<Vec<PackagePermission>, String> {
+    devtools::get_package_permissions(&serial, &package_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn set_package_permission(
+    serial: String,
+    package_name: String,
+    permission: String,
+    grant: bool,
+) -> Result<(), String> {
+    devtools::set_package_permission(&serial, &package_name, &permission, grant)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn wireless_adb_pair(addr: String, pairing_code: String) -> Result<String, String> {
+    devices::wireless_adb_pair(&addr, &pairing_code)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_mdns_services() -> Result<Vec<MdnsServiceInfo>, String> {
+    devices::list_mdns_services().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_wireless_endpoints() -> Result<Vec<SavedWirelessEndpoint>, String> {
+    storage::load_wireless_endpoints().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_wireless_endpoint(
+    endpoint: SavedWirelessEndpoint,
+) -> Result<Vec<SavedWirelessEndpoint>, String> {
+    let mut list = storage::load_wireless_endpoints().map_err(String::from)?;
+    let target = endpoint.addr.trim().to_string();
+    if let Some(existing) = list.iter_mut().find(|e| e.addr == target) {
+        *existing = endpoint;
+    } else {
+        list.push(endpoint);
+    }
+    storage::save_wireless_endpoints(&list).map_err(String::from)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn remove_wireless_endpoint(addr: String) -> Result<Vec<SavedWirelessEndpoint>, String> {
+    let mut list = storage::load_wireless_endpoints().map_err(String::from)?;
+    let target = addr.trim();
+    list.retain(|e| e.addr != target);
+    storage::save_wireless_endpoints(&list).map_err(String::from)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn promote_usb_to_wifi(serial: String, port: u16) -> Result<String, String> {
+    devices::promote_usb_to_wifi(&serial, port)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn reconnect_wireless_endpoint(addr: String) -> Result<String, String> {
+    devices::reconnect_wireless_endpoint(&addr)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_ddms_processes(serial: String) -> Result<Vec<DdmsProcessInfo>, String> {
+    ddms::list_ddms_processes(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn ddms_dump_hierarchy_ex(
+    serial: String,
+    pid: u32,
+    view_root: String,
+    include_screenshot: bool,
+) -> Result<LayoutCaptureResponse, String> {
+    ddms::ddms_dump_hierarchy_ex(&serial, pid, &view_root, include_screenshot)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn ddms_force_gc(serial: String, pid: u32) -> Result<(), String> {
+    ddms::ddms_force_gc(&serial, pid).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_tunnels(serial: String) -> Result<Vec<TunnelEntry>, String> {
+    tunnels::list_tunnels(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn add_tunnel(
+    serial: String,
+    kind: String,
+    local: String,
+    remote: String,
+) -> Result<(), String> {
+    tunnels::add_tunnel(&serial, &kind, &local, &remote)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn remove_tunnel(
+    serial: String,
+    kind: String,
+    spec: String,
+) -> Result<(), String> {
+    tunnels::remove_tunnel(&serial, &kind, &spec)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn clear_all_tunnels(serial: String, kind: String) -> Result<(), String> {
+    tunnels::clear_all_tunnels(&serial, &kind)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_process_metrics(serial: String) -> Result<Vec<ProcessMetric>, String> {
+    profiler::list_process_metrics(&serial)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_app_mem_info(
+    serial: String,
+    package_name: String,
+) -> Result<MemInfoSummary, String> {
+    profiler::get_app_mem_info(&serial, &package_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_app_gfx_info(
+    serial: String,
+    package_name: String,
+    reset: bool,
+) -> Result<GfxInfoSummary, String> {
+    profiler::get_app_gfx_info(&serial, &package_name, reset)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn send_intent(serial: String, req: IntentRequest) -> Result<String, String> {
+    devtools::send_intent(&serial, &req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn start_screen_record(
+    serial: String,
+    max_size: u32,
+    bit_rate_mbps: u32,
+) -> Result<String, String> {
+    capture::start_screen_record(&serial, max_size, bit_rate_mbps)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn stop_screen_record(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    record_id: String,
+    local_dest_path: String,
+) -> Result<String, String> {
+    capture::stop_screen_record(app, tasks.inner().clone(), &record_id, &local_dest_path)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn capture_bugreport(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    local_dest_path: String,
+) -> Result<String, String> {
+    capture::capture_bugreport(app, tasks.inner().clone(), &serial, &local_dest_path)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn pull_latest_anr(serial: String) -> Result<String, String> {
+    capture::pull_latest_anr(&serial).await.map_err(Into::into)
 }

@@ -3,7 +3,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{AppSettings, BookmarkData, WindowState};
+use crate::models::{AppSettings, BookmarkData, SavedWirelessEndpoint, WindowState};
 
 fn config_dir() -> AppResult<PathBuf> {
     let base = dirs::config_dir()
@@ -70,4 +70,14 @@ pub fn load_window_state() -> Option<WindowState> {
 pub fn save_window_state(state: &WindowState) -> AppResult<()> {
     let path = config_dir()?.join("window_state.json");
     write_json_atomic(&path, state)
+}
+
+pub fn load_wireless_endpoints() -> AppResult<Vec<SavedWirelessEndpoint>> {
+    let path = config_dir()?.join("wireless_endpoints.json");
+    read_json_or_default(&path)
+}
+
+pub fn save_wireless_endpoints(endpoints: &[SavedWirelessEndpoint]) -> AppResult<()> {
+    let path = config_dir()?.join("wireless_endpoints.json");
+    write_json_atomic(&path, &endpoints)
 }

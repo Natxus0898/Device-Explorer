@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -11,8 +11,8 @@ use crate::adb::protocol::{open_transport, read_hex_prefixed, run_exec_bytes, se
 use crate::adb::shell::run_shell;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ActiveAppWindow, LayoutBounds, LayoutCaptureResponse, LayoutNode, ProfileMetrics,
-    ViewPropertyItem,
+    ActiveAppWindow, DdmsProcessInfo, LayoutBounds, LayoutCaptureResponse, LayoutNode,
+    ProfileMetrics, ViewPropertyItem,
 };
 
 const JDWP_HANDSHAKE: &[u8; 14] = b"JDWP-Handshake";
@@ -24,6 +24,7 @@ const JDWP_DDM_CMD: u8 = 1;
 
 const CHUNK_HELO: &[u8; 4] = b"HELO";
 const CHUNK_FEAT: &[u8; 4] = b"FEAT";
+const CHUNK_HPGC: &[u8; 4] = b"HPGC";
 const CHUNK_VULW: &[u8; 4] = b"VULW";
 const CHUNK_VURT: &[u8; 4] = b"VURT";
 const CHUNK_VUOP: &[u8; 4] = b"VUOP";
@@ -36,6 +37,7 @@ const VUOP_PROFILE_VIEW: i32 = 3;
 const VUOP_INVOKE_VIEW_METHOD: i32 = 4;
 
 const MAX_CONCURRENT_JDWP_PROBES: usize = 24;
+const MAX_DDMS_PROCESS_PROBES: usize = 32;
 
 // --- ADB JDWP Transport ---
 
@@ -312,7 +314,7 @@ fn extract_activity_from_view_root(view_root: &str) -> String {
 }
 
 async fn probe_jdwp_pid(serial: String, pid: u32) -> AppResult<Vec<ActiveAppWindow>> {
-    let step_timeout = Duration::from_millis(400);
+    let step_timeout = Duration::from_millis(900);
     let mut client = JdwpClient::connect(&serial, pid).await?;
     let app_name = client.helo(step_timeout).await.unwrap_or_default();
     let features = client.feat(step_timeout).await?;
@@ -350,13 +352,13 @@ pub async fn list_jdwp_windows(serial: &str) -> AppResult<Vec<ActiveAppWindow>> 
         return Ok(Vec::new());
     }
 
-    // Probe up to 24 most recent PIDs concurrently with a strict 450ms per-PID timeout.
+    // Probe up to 24 most recent PIDs concurrently with a 1200ms per-PID timeout.
     let mut set = JoinSet::new();
     for pid in pids.into_iter().rev().take(MAX_CONCURRENT_JDWP_PROBES) {
         let serial_owned = serial.to_string();
         set.spawn(async move {
             tokio::time::timeout(
-                Duration::from_millis(450),
+                Duration::from_millis(1200),
                 probe_jdwp_pid(serial_owned, pid),
             )
             .await
@@ -371,6 +373,255 @@ pub async fn list_jdwp_windows(serial: &str) -> AppResult<Vec<ActiveAppWindow>> 
     }
 
     Ok(windows)
+}
+
+struct JdwpProbeDetails {
+    #[allow(dead_code)]
+    pid: u32,
+    app_name: String,
+    features: Vec<String>,
+    windows: Vec<String>,
+}
+
+async fn probe_jdwp_process(serial: String, pid: u32) -> AppResult<JdwpProbeDetails> {
+    let step_timeout = Duration::from_millis(900);
+    let mut client = JdwpClient::connect(&serial, pid).await?;
+    let app_name = client.helo(step_timeout).await.unwrap_or_default();
+    let features = client.feat(step_timeout).await.unwrap_or_default();
+    let windows = if features.iter().any(|f| f == "view-hierarchy") {
+        client
+            .vulw(step_timeout)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| !w.trim().is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(JdwpProbeDetails {
+        pid,
+        app_name,
+        features,
+        windows,
+    })
+}
+
+fn parse_ps_processes(raw: &str) -> (HashMap<u32, (String, u64, String)>, HashMap<String, (u32, String, u64)>) {
+    let mut by_pid: HashMap<u32, (String, u64, String)> = HashMap::new();
+    let mut by_name: HashMap<String, (u32, String, u64)> = HashMap::new();
+
+    for line in raw.replace('\r', "").lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(user) = parts.next() else {
+            continue;
+        };
+        let Some(rss_str) = parts.next() else {
+            continue;
+        };
+        let rss_kb = rss_str.parse::<u64>().unwrap_or(0);
+        let name_parts: Vec<&str> = parts.collect();
+        let name = name_parts.join(" ");
+        if name.is_empty() {
+            continue;
+        }
+        by_pid.insert(pid, (user.to_string(), rss_kb, name.clone()));
+        by_name
+            .entry(name)
+            .or_insert_with(|| (pid, user.to_string(), rss_kb));
+    }
+
+    (by_pid, by_name)
+}
+
+fn parse_window_manager_packages(raw: &str) -> Vec<(String, Vec<String>)> {
+    let mut pkg_order: Vec<String> = Vec::new();
+    let mut pkg_windows: HashMap<String, Vec<String>> = HashMap::new();
+
+    for line in raw.replace('\r', "").lines() {
+        let Some(win_start) = line.find("Window{") else {
+            continue;
+        };
+        let after = &line[win_start + "Window{".len()..];
+        let inner = after.split('}').next().unwrap_or(after);
+        for tok in inner.split_whitespace() {
+            let cleaned = tok.trim_end_matches(|c: char| matches!(c, ':' | ','));
+            if let Some((pkg, act)) = cleaned.split_once('/') {
+                if pkg.contains('.')
+                    && !act.is_empty()
+                    && !pkg.contains('=')
+                    && !pkg.contains(':')
+                    && pkg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                {
+                    let full_act = if act.starts_with('.') {
+                        format!("{}{}", pkg, act)
+                    } else {
+                        act.to_string()
+                    };
+                    let label = format!("{}/{}", pkg, full_act);
+                    let entry = pkg_windows.entry(pkg.to_string()).or_insert_with(|| {
+                        pkg_order.push(pkg.to_string());
+                        Vec::new()
+                    });
+                    if !entry.contains(&label) {
+                        entry.push(label);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pkg_order
+        .into_iter()
+        .filter_map(|pkg| pkg_windows.remove(&pkg).map(|wins| (pkg, wins)))
+        .collect()
+}
+
+/// Authentic `monitor.bat` DDMS Process & Window Explorer backend.
+/// Combines live JDWP `HELO`/`FEAT`/`VULW` probes with `ps` metrics and `dumpsys window windows`.
+pub async fn list_ddms_processes(serial: &str) -> AppResult<Vec<DdmsProcessInfo>> {
+    let (jdwp_res, ps_res, win_res) = tokio::join!(
+        list_jdwp_pids(serial),
+        run_shell(
+            serial,
+            "ps -A -o PID,USER,RSS,NAME 2>/dev/null || ps -o PID,USER,RSS,NAME 2>/dev/null",
+            false,
+        ),
+        run_shell(
+            serial,
+            "dumpsys window windows 2>/dev/null | grep -E 'Window #' | head -n 60",
+            false,
+        ),
+    );
+
+    let jdwp_pids = jdwp_res.unwrap_or_default();
+    let ps_raw = ps_res.unwrap_or_default();
+    let win_raw = win_res.unwrap_or_default();
+
+    let (ps_by_pid, ps_by_name) = parse_ps_processes(&ps_raw);
+    let gui_packages = parse_window_manager_packages(&win_raw);
+
+    let probed_pids: Vec<u32> = jdwp_pids
+        .into_iter()
+        .rev()
+        .take(MAX_DDMS_PROCESS_PROBES)
+        .collect();
+
+    let mut set = JoinSet::new();
+    for &pid in &probed_pids {
+        let serial_owned = serial.to_string();
+        set.spawn(async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(1200),
+                probe_jdwp_process(serial_owned, pid),
+            )
+            .await;
+            (pid, res)
+        });
+    }
+
+    let mut probed_map: HashMap<u32, JdwpProbeDetails> = HashMap::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((pid, Ok(Ok(details)))) = joined {
+            probed_map.insert(pid, details);
+        }
+    }
+
+    let mut processes: Vec<DdmsProcessInfo> = Vec::new();
+    let mut seen_pids: HashSet<u32> = HashSet::new();
+    let mut seen_pkgs: HashSet<String> = HashSet::new();
+
+    for pid in probed_pids {
+        let (user, rss_kb, ps_name) = ps_by_pid
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), 0, String::new()));
+
+        let (package_name, features, windows) = if let Some(details) = probed_map.remove(&pid) {
+            let pkg = if !details.app_name.is_empty() {
+                details.app_name
+            } else if !ps_name.is_empty() {
+                ps_name
+            } else {
+                format!("pid:{}", pid)
+            };
+            (pkg, details.features, details.windows)
+        } else {
+            let pkg = if !ps_name.is_empty() {
+                ps_name
+            } else {
+                format!("pid:{}", pid)
+            };
+            (pkg, Vec::new(), Vec::new())
+        };
+
+        seen_pids.insert(pid);
+        seen_pkgs.insert(package_name.clone());
+        processes.push(DdmsProcessInfo {
+            pid,
+            package_name,
+            user,
+            rss_kb,
+            is_debuggable: true,
+            features,
+            windows,
+        });
+    }
+
+    for (pkg, windows) in gui_packages {
+        if seen_pkgs.contains(&pkg) {
+            continue;
+        }
+        let (pid, user, rss_kb) = ps_by_name
+            .get(&pkg)
+            .cloned()
+            .unwrap_or_else(|| (0, String::new(), 0));
+        if pid != 0 && seen_pids.contains(&pid) {
+            continue;
+        }
+        seen_pkgs.insert(pkg.clone());
+        if pid != 0 {
+            seen_pids.insert(pid);
+        }
+        processes.push(DdmsProcessInfo {
+            pid,
+            package_name: pkg,
+            user,
+            rss_kb,
+            is_debuggable: false,
+            features: Vec::new(),
+            windows,
+        });
+    }
+
+    processes.sort_by(|a, b| {
+        b.is_debuggable
+            .cmp(&a.is_debuggable)
+            .then_with(|| (!b.windows.is_empty()).cmp(&(!a.windows.is_empty())))
+            .then_with(|| b.rss_kb.cmp(&a.rss_kb))
+            .then_with(|| a.package_name.cmp(&b.package_name))
+    });
+
+    Ok(processes)
+}
+
+/// Trigger an explicit Dalvik/ART garbage collection via DDMS `HPGC` chunk.
+pub async fn ddms_force_gc(serial: &str, pid: u32) -> AppResult<()> {
+    let mut client = JdwpClient::connect(serial, pid).await?;
+    let _ = client.helo(Duration::from_secs(3)).await;
+    let _ = client
+        .send_chunk(CHUNK_HPGC, &[], Duration::from_secs(5))
+        .await?;
+    Ok(())
 }
 
 async fn dump_vurt_hierarchy(
@@ -398,21 +649,30 @@ async fn dump_vurt_hierarchy(
     Ok((app_name, text))
 }
 
-/// Capture an authentic DDMS ViewDebug hierarchy via JDWP `VURT` in parallel with screenshot + display info.
-pub async fn ddms_dump_hierarchy(
+/// Capture an authentic DDMS ViewDebug hierarchy via JDWP `VURT` with optional screenshot capture.
+pub async fn ddms_dump_hierarchy_ex(
     serial: &str,
     pid: u32,
     view_root: &str,
+    include_screenshot: bool,
 ) -> AppResult<LayoutCaptureResponse> {
     let started = Instant::now();
 
-    let (png_res, meta_res, vurt_res) = tokio::join!(
-        run_exec_bytes(serial, "screencap -p"),
-        run_shell(serial, "wm size; wm density", false),
-        dump_vurt_hierarchy(serial, pid, view_root),
-    );
+    let (png_bytes, meta_res, vurt_res) = if include_screenshot {
+        let (png_res, meta_res, vurt_res) = tokio::join!(
+            run_exec_bytes(serial, "screencap -p"),
+            run_shell(serial, "wm size; wm density", false),
+            dump_vurt_hierarchy(serial, pid, view_root),
+        );
+        (png_res.unwrap_or_default(), meta_res, vurt_res)
+    } else {
+        let (meta_res, vurt_res) = tokio::join!(
+            run_shell(serial, "wm size; wm density", false),
+            dump_vurt_hierarchy(serial, pid, view_root),
+        );
+        (Vec::new(), meta_res, vurt_res)
+    };
 
-    let png_bytes = png_res.unwrap_or_default();
     let screenshot_base64 = if png_bytes.is_empty() {
         String::new()
     } else {
@@ -435,7 +695,7 @@ pub async fn ddms_dump_hierarchy(
         density: display.density,
         active_activity,
         active_package: app_name,
-        source: "ddms".to_string(),
+        source: "ddms-jdwp".to_string(),
         jdwp_pid: Some(pid),
         jdwp_view_root: Some(view_root.to_string()),
         node_count,
@@ -443,6 +703,15 @@ pub async fn ddms_dump_hierarchy(
         raw_xml: raw_text,
         elapsed_ms,
     })
+}
+
+/// Capture an authentic DDMS ViewDebug hierarchy via JDWP `VURT` in parallel with screenshot + display info.
+pub async fn ddms_dump_hierarchy(
+    serial: &str,
+    pid: u32,
+    view_root: &str,
+) -> AppResult<LayoutCaptureResponse> {
+    ddms_dump_hierarchy_ex(serial, pid, view_root, true).await
 }
 
 /// Profile a view subtree via JDWP `VUOP` (`VUOP_PROFILE_VIEW`) and compute sibling-relative traffic-light ratings.

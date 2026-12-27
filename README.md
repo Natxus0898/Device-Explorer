@@ -102,23 +102,26 @@ Most third-party ADB explorers on Windows shell out to a brand-new `adb.exe` sub
 - **Visual & Structural Regression Diffing**: Compare any two snapshots across builds using interactive **Split-Slider** and **Onion-Skin** visual overlays alongside **structural hierarchy diffing** to immediately spot added/removed views, shifted bounds, and property regressions.
 
 ### 📦 Package Manager
-- **Full App Inventory**: Browse User and System packages with instant search, version info, APK path, and permissions.
-- **One-Click Actions**: Install `.apk` files, extract/pull APKs to PC, launch main activity, force-stop, clear data, disable/enable, or uninstall.
+- **Full App Inventory & Runtime Permissions**: Browse User and System packages with instant search, version info, APK path, and 1-click **`pm grant` / `pm revoke`** runtime permission toggles.
+- **One-Click Actions**: Install `.apk` / `.xapk` bundles, extract/pull APKs to PC, launch main activity, force-stop, clear data, disable/enable, or uninstall.
 
 ### 📜 Live Streaming Logcat
-- **Real-Time Ring-Buffered Stream**: Streams `logcat` over TCP without dropping frames or locking up the UI.
-- **Precision Filtering**: Filter by log level (`V / D / I / W / E / F`), tag, PID/package, or free-text search, with pause, clear, and export.
+- **Real-Time Ring-Buffered Stream**: Virtualized non-UTF-8-safe `logcat` streaming over TCP without dropping frames or locking up the UI.
+- **Precision Filtering**: Filter by buffer (`main`/`system`/`crash`/`events`/`radio`), log level (`V / D / I / W / E / F`), tag, PID/package, or free-text search, with pause, buffer-specific clear, and native `.log` export.
 
-### 💻 Interactive ADB Shell
-- **Built-In Device Terminal**: Run shell commands directly against the active device with command history, ANSI-clean output, and root toggle — no external terminal window needed.
+### 💻 Interactive ADB Shell & Intent Lab
+- **Built-In Device Terminal**: Run shell commands directly against the active device with command history, 30s timeout protection, quick presets, and root toggle.
+- **Intent, Deep Link & Broadcast Lab**: Fire `am start`, `am broadcast`, `am startservice`, and `am start-foreground-service` with URI, MIME type, component, category, and typed extras (`string`/`int`/`bool`/`float`).
 
-### 📊 Device Dashboard & Permission Lint
-- **Single-Round-Trip Telemetry**: Battery health/temperature, CPU/RAM utilization, storage partitions, Android OS/SDK/ABI, IP address, and display metrics fetched in one batched query.
-- **Permission Lint**: Audit dangerous and runtime permissions across installed apps at a glance.
+### 📊 Device Dashboard, Live Profiler & Diagnostics
+- **Single-Round-Trip Telemetry**: Battery health/temperature, RAM utilization, storage partitions, Android OS/SDK/ABI, IP address, and display metrics.
+- **Live Process, Memory & Jank Profiler**: Real-time CPU%/RSS process monitor with per-app `dumpsys meminfo` breakdown (Java/Native/Graphics/Code), `dumpsys gfxinfo` 16.6ms frame-jank percentiles (`p50`/`p90`/`p95`/`p99`), and 1-click Force GC (`HPGC`) / Force Stop.
+- **Screen Recording (`.mp4`), Bugreport (`.zip`) & ANR Pull**: Record `.mp4` directly from the mirror toolbar with clean `SIGINT` finalization, stream `bugreportz -s` directly to PC, and pull the latest ANR trace in one click.
 
-### 📡 Wireless ADB & Quick Controls
-- **Effortless Wi-Fi Pairing**: Connect over `adb tcpip 5555` or Android 11+ wireless pairing (`ip:port` + pairing code) straight from the UI.
-- **Quick Device Controls**: Volume, power, navigation keys, screen awake toggle, reboot (`system` / `recovery` / `bootloader`), and dark/light theme.
+### 📡 Bulletproof Wireless ADB & Port Tunnels
+- **Auto-Reconnect Watchdog**: Automatically detects `offline` Wi-Fi transports, reaps stale connections (`host:disconnect`), and reconnects with exponential backoff (`1s → 30s`) while pulsing the TopBar Device Pill and auto-refreshing errored file tabs on recovery.
+- **Android 11+ Pairing, mDNS Discovery & 1-Click USB → Wi-Fi**: Pair via `host:pair`, discover `_adb-tls-connect._tcp` services via `host:mdns:services`, save endpoints with per-device auto-reconnect, and promote USB devices to Wi-Fi in one click.
+- **Port Forwarding & Reverse Tunnels**: Native TCP `forward` (`PC → Device`) and `reverse` (`Device → PC`) tunnel manager with 1-click presets (`Metro :8081`, `Vite :5173`, `API :3000`, `Chrome DevTools :9222`).
 
 ### ⌘ Command Palette (`Ctrl+K`) & Session Persistence
 - **Keyboard-First Workflow**: Press `Ctrl+K` anywhere to jump to panels, trigger device actions, switch dock views, connect wireless devices, or run power commands in milliseconds.

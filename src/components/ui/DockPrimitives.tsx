@@ -12,8 +12,11 @@ export function useDockSerial(propSerial?: string): string {
   const panels = useExplorerStore((s) => s.panels);
   const activePanelId = useExplorerStore((s) => s.activePanelId);
 
-  if (propSerial !== undefined) return propSerial;
   const online = devices.filter((d) => d.state === "device");
+  if (propSerial !== undefined) {
+    return online.some((d) => d.serial === propSerial) ? propSerial : "";
+  }
+  if (online.length === 0) return "";
   if (dockSerial && online.some((d) => d.serial === dockSerial)) {
     return dockSerial;
   }
@@ -21,7 +24,7 @@ export function useDockSerial(propSerial?: string): string {
   if (activePanel?.serial && online.some((d) => d.serial === activePanel.serial)) {
     return activePanel.serial;
   }
-  return online[0]?.serial ?? activePanel?.serial ?? "";
+  return online[0]?.serial ?? "";
 }
 
 interface DockEmptyStateProps {

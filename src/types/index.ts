@@ -350,3 +350,100 @@ export interface DeviceCapabilities {
   isRooted: boolean;
   adbdRoot: boolean;
 }
+
+export interface SavedWirelessEndpoint {
+  addr: string;
+  label: string;
+  physicalSerial: string;
+  autoReconnect: boolean;
+  lastSeenEpoch: number;
+  mode: string;
+}
+
+export interface MdnsServiceInfo {
+  name: string;
+  serviceType: string;
+  addr: string;
+}
+
+export interface WirelessStatusEvent {
+  addr: string;
+  state: "connected" | "reconnecting" | "offline" | "failed";
+  attempt: number;
+  message: string;
+}
+
+export interface DdmsProcessInfo {
+  pid: number;
+  packageName: string;
+  user: string;
+  rssKb: number;
+  isDebuggable: boolean;
+  features: string[];
+  windows: string[];
+}
+
+export interface PackagePermission {
+  name: string;
+  granted: boolean;
+  isRuntime: boolean;
+  flags: string[];
+}
+
+export interface TunnelEntry {
+  kind: "forward" | "reverse";
+  local: string;
+  remote: string;
+}
+
+export interface ProcessMetric {
+  pid: number;
+  user: string;
+  cpuPercent: number;
+  memPercent: number;
+  rssKb: number;
+  state: string;
+  name: string;
+}
+
+export interface MemInfoSummary {
+  packageName: string;
+  totalPssKb: number;
+  javaHeapKb: number;
+  nativeHeapKb: number;
+  codeKb: number;
+  stackKb: number;
+  graphicsKb: number;
+  privateOtherKb: number;
+  views: number;
+  activities: number;
+}
+
+export interface GfxInfoSummary {
+  packageName: string;
+  totalFrames: number;
+  jankyFrames: number;
+  jankyPercent: number;
+  p50Ms: number;
+  p90Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+}
+
+export interface IntentExtra {
+  kind: "string" | "int" | "bool" | "float";
+  key: string;
+  value: string;
+}
+
+export interface IntentRequest {
+  mode: "activity" | "broadcast" | "service" | "fg_service";
+  action: string;
+  uri: string;
+  mimeType: string;
+  packageName: string;
+  component: string;
+  category: string;
+  extras: IntentExtra[];
+  useRoot: boolean;
+}

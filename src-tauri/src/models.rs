@@ -469,3 +469,122 @@ pub struct DeviceCapabilities {
     pub is_rooted: bool,
     pub adbd_root: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWirelessEndpoint {
+    pub addr: String,
+    pub label: String,
+    pub physical_serial: String,
+    pub auto_reconnect: bool,
+    pub last_seen_epoch: i64,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MdnsServiceInfo {
+    pub name: String,
+    pub service_type: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WirelessStatusEvent {
+    pub addr: String,
+    pub state: String,
+    pub attempt: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DdmsProcessInfo {
+    pub pid: u32,
+    pub package_name: String,
+    pub user: String,
+    pub rss_kb: u64,
+    pub is_debuggable: bool,
+    pub features: Vec<String>,
+    pub windows: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackagePermission {
+    pub name: String,
+    pub granted: bool,
+    pub is_runtime: bool,
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelEntry {
+    pub kind: String,
+    pub local: String,
+    pub remote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessMetric {
+    pub pid: u32,
+    pub user: String,
+    pub cpu_percent: f64,
+    pub mem_percent: f64,
+    pub rss_kb: u64,
+    pub state: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MemInfoSummary {
+    pub package_name: String,
+    pub total_pss_kb: u64,
+    pub java_heap_kb: u64,
+    pub native_heap_kb: u64,
+    pub code_kb: u64,
+    pub stack_kb: u64,
+    pub graphics_kb: u64,
+    pub private_other_kb: u64,
+    pub views: u32,
+    pub activities: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GfxInfoSummary {
+    pub package_name: String,
+    pub total_frames: u64,
+    pub janky_frames: u64,
+    pub janky_percent: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentExtra {
+    pub kind: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRequest {
+    pub mode: String,
+    pub action: String,
+    pub uri: String,
+    pub mime_type: String,
+    pub package_name: String,
+    pub component: String,
+    pub category: String,
+    pub extras: Vec<IntentExtra>,
+    pub use_root: bool,
+}

@@ -90,6 +90,12 @@ pub fn parse_hex_len(buf: &[u8; 4]) -> AppResult<usize> {
 
 /// Send a framed ADB request and verify the 4-byte `OKAY` / `FAIL` response.
 pub async fn send_request(stream: &mut TcpStream, req: &str) -> AppResult<()> {
+    if req.len() > 0xFFFF {
+        return Err(AppError::Adb(format!(
+            "ADB request exceeds 65535 bytes ({})",
+            req.len()
+        )));
+    }
     let frame = encode_frame(req);
     stream.write_all(frame.as_bytes()).await?;
 
@@ -227,12 +233,42 @@ pub async fn run_tcpip_service(serial: &str, port: u16) -> AppResult<String> {
 
 /// Connect to a wireless ADB device (`host:connect:<addr>`).
 pub async fn host_connect(addr: &str) -> AppResult<String> {
-    host_command(&format!("host:connect:{}", addr)).await
+    let resp = host_command(&format!("host:connect:{}", addr.trim())).await?;
+    let lower = resp.to_lowercase();
+    if lower.contains("cannot connect")
+        || lower.contains("failed to connect")
+        || lower.contains("unable to connect")
+        || lower.contains("bad port")
+        || lower.contains("empty host")
+    {
+        return Err(AppError::Adb(resp));
+    }
+    Ok(resp)
+}
+
+/// Pair with a wireless ADB device (`host:pair:<pairing_code>:<addr>`).
+pub async fn host_pair(addr: &str, pairing_code: &str) -> AppResult<String> {
+    let resp = host_command(&format!(
+        "host:pair:{}:{}",
+        pairing_code.trim(),
+        addr.trim()
+    ))
+    .await?;
+    let lower = resp.to_lowercase();
+    if lower.contains("failed") || lower.contains("cannot") || lower.contains("invalid") {
+        return Err(AppError::Adb(resp));
+    }
+    Ok(resp)
+}
+
+/// Query mDNS-discovered ADB wireless services (`host:mdns:services`).
+pub async fn host_mdns_services() -> AppResult<String> {
+    host_command("host:mdns:services").await
 }
 
 /// Disconnect a wireless ADB device (`host:disconnect:<addr>`).
 pub async fn host_disconnect(addr: &str) -> AppResult<String> {
-    host_command(&format!("host:disconnect:{}", addr)).await
+    host_command(&format!("host:disconnect:{}", addr.trim())).await
 }
 
 #[cfg(test)]

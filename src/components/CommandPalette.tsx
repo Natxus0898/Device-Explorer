@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
+  ArrowLeftRight,
+  Bug,
   Camera,
   Columns2,
+  Cpu,
   ExternalLink,
   Eye,
   FileText,
@@ -17,6 +20,7 @@ import {
   RefreshCw,
   ScrollText,
   Search,
+  Send,
   ShieldAlert,
   Smartphone,
   Sun,
@@ -39,11 +43,13 @@ interface PaletteAction {
 export const CommandPalette: React.FC = () => {
   const open = useExplorerStore((s) => s.commandPaletteOpen);
   const setOpen = useExplorerStore((s) => s.setCommandPaletteOpen);
+  const devices = useExplorerStore((s) => s.devices);
   const panels = useExplorerStore((s) => s.panels);
   const activePanelId = useExplorerStore((s) => s.activePanelId);
   const settings = useExplorerStore((s) => s.settings);
 
-  const setRightDock = useExplorerStore((s) => s.setRightDock);
+  const openRightDock = useExplorerStore((s) => s.openRightDock);
+  const bumpSnapshotTick = useExplorerStore((s) => s.bumpSnapshotTick);
   const setDockFullWidth = useExplorerStore((s) => s.setDockFullWidth);
   const setDeviceChooserOpen = useExplorerStore((s) => s.setDeviceChooserOpen);
   const setPermissionLintOpen = useExplorerStore((s) => s.setPermissionLintOpen);
@@ -80,6 +86,7 @@ export const CommandPalette: React.FC = () => {
           void api
             .captureAndSaveSnapshot(serial, "", "ddms")
             .then((meta) => {
+              bumpSnapshotTick();
               addToast(
                 "success",
                 `Snapshot saved (${meta.activePackage || meta.deviceModel} · ${meta.nodeCount} nodes)`
@@ -95,7 +102,10 @@ export const CommandPalette: React.FC = () => {
         label: "Open Live Device Mirror (Low-Lag H.264)",
         group: "Developer Tools",
         icon: MonitorSmartphone,
-        run: () => setRightDock("mirror"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("mirror");
+        },
       },
       {
         id: "layout",
@@ -103,7 +113,7 @@ export const CommandPalette: React.FC = () => {
         group: "Developer Tools",
         icon: Layers,
         run: () => {
-          setRightDock("layout");
+          openRightDock("layout");
           setDockFullWidth(true);
         },
       },
@@ -112,21 +122,30 @@ export const CommandPalette: React.FC = () => {
         label: "Open Package Manager (Apps)",
         group: "Developer Tools",
         icon: Package,
-        run: () => setRightDock("apps"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("apps");
+        },
       },
       {
         id: "logcat",
         label: "Open Live Logcat Viewer",
         group: "Developer Tools",
         icon: ScrollText,
-        run: () => setRightDock("logcat"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("logcat");
+        },
       },
       {
         id: "shell",
         label: "Open Interactive ADB Shell",
         group: "Developer Tools",
         icon: Terminal,
-        run: () => setRightDock("shell"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("shell");
+        },
       },
       {
         id: "search",
@@ -134,21 +153,98 @@ export const CommandPalette: React.FC = () => {
         group: "Developer Tools",
         shortcut: "Ctrl+Shift+F",
         icon: Search,
-        run: () => setRightDock("search"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("search");
+        },
       },
       {
         id: "dashboard",
         label: "Open Device Dashboard",
         group: "Developer Tools",
         icon: Activity,
-        run: () => setRightDock("dashboard"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("dashboard");
+        },
+      },
+      {
+        id: "profiler",
+        label: "Open Live Process & Jank Profiler",
+        group: "Developer Tools",
+        icon: Cpu,
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("dashboard");
+        },
       },
       {
         id: "tools",
         label: "Open Device Tools (Screenshot, Remote, Wireless ADB)",
         group: "Developer Tools",
         icon: Wrench,
-        run: () => setRightDock("tools"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("tools");
+        },
+      },
+      {
+        id: "tunnels",
+        label: "Open Port Forwarding & Reverse Tunnels",
+        group: "Developer Tools",
+        icon: ArrowLeftRight,
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("tools");
+        },
+      },
+      {
+        id: "intent-lab",
+        label: "Open Intent & Broadcast Lab",
+        group: "Developer Tools",
+        icon: Send,
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("tools");
+        },
+      },
+      {
+        id: "pull-anr",
+        label: "Pull Latest ANR Trace",
+        group: "Developer Tools",
+        icon: Bug,
+        run: () => {
+          const online = devices.filter((d) => d.state === "device");
+          const serial =
+            (activePanel?.serial &&
+            online.some((d) => d.serial === activePanel.serial)
+              ? activePanel.serial
+              : online[0]?.serial) ?? "";
+          if (!serial) {
+            addToast("error", "No connected device available to pull ANR trace");
+            return;
+          }
+          addToast("info", "Pulling latest ANR trace…");
+          void api
+            .pullLatestAnr(serial)
+            .then(async (trace) => {
+              try {
+                await navigator.clipboard.writeText(trace);
+                addToast(
+                  "success",
+                  `ANR trace copied to clipboard (${trace.length.toLocaleString()} chars)`
+                );
+              } catch {
+                addToast(
+                  "success",
+                  `ANR trace pulled (${trace.length.toLocaleString()} chars)`
+                );
+              }
+            })
+            .catch((err) => {
+              addToast("error", `Failed to pull ANR trace: ${String(err)}`);
+            });
+        },
       },
       {
         id: "preview",
@@ -156,7 +252,10 @@ export const CommandPalette: React.FC = () => {
         group: "Developer Tools",
         shortcut: "Space",
         icon: FileText,
-        run: () => setRightDock("preview"),
+        run: () => {
+          setDockFullWidth(false);
+          openRightDock("preview");
+        },
       },
       {
         id: "lint",
@@ -244,7 +343,10 @@ export const CommandPalette: React.FC = () => {
       activePanel,
       addTab,
       addToast,
+      bumpSnapshotTick,
+      devices,
       installApkFlow,
+      openRightDock,
       promptNewFolder,
       refreshDevices,
       refreshTab,
@@ -252,7 +354,6 @@ export const CommandPalette: React.FC = () => {
       setDeviceChooserOpen,
       setDockFullWidth,
       setPermissionLintOpen,
-      setRightDock,
       settings.showHidden,
       settings.theme,
       updateSettings,

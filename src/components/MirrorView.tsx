@@ -18,6 +18,7 @@ import {
   Sun,
   Volume1,
   Volume2,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useExplorerStore } from "../store/useExplorerStore";
@@ -144,12 +145,17 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
   const [keyboardFocused, setKeyboardFocused] = useState(false);
   const [ripples, setRipples] = useState<TouchRipple[]>([]);
   const [capturingPng, setCapturingPng] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordBusy, setRecordBusy] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const fpsBadgeRef = useRef<HTMLSpanElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const streamIdRef = useRef<string | null>(null);
+  const recordIdRef = useRef<string | null>(null);
+  const monkeyAvailableRef = useRef<boolean>(true);
   const streamGenRef = useRef<number>(0);
   const startingRef = useRef<boolean>(false);
   const hasFrameRef = useRef<boolean>(false);
@@ -523,9 +529,19 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     webCodecsSupported,
   ]);
 
+  // Screen recording live timer
+  useEffect(() => {
+    if (!recording) return;
+    const timer = window.setInterval(() => {
+      setRecordSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording]);
+
   // Fetch display info when serial changes, and stop any previous stream
   useEffect(() => {
     void stopStream();
+    monkeyAvailableRef.current = true;
     if (typeTimerRef.current !== null) {
       window.clearTimeout(typeTimerRef.current);
       typeTimerRef.current = null;
@@ -614,12 +630,17 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
       lastMoveTime: now,
     };
 
-    api.mirrorTouchEvent(serial, "down", mapped.devX, mapped.devY).catch(() => {});
+    if (monkeyAvailableRef.current) {
+      api.mirrorTouchEvent(serial, "down", mapped.devX, mapped.devY).catch(() => {
+        monkeyAvailableRef.current = false;
+      });
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId || !serial) return;
+    if (!monkeyAvailableRef.current) return;
     const now = performance.now();
     if (now - drag.lastMoveTime < 16) return;
     drag.lastMoveTime = now;
@@ -627,7 +648,9 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     const mapped = mapClientToDevice(e.clientX, e.clientY);
     if (!mapped) return;
 
-    api.mirrorTouchEvent(serial, "move", mapped.devX, mapped.devY).catch(() => {});
+    api.mirrorTouchEvent(serial, "move", mapped.devX, mapped.devY).catch(() => {
+      monkeyAvailableRef.current = false;
+    });
   };
 
   const finishPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -642,12 +665,33 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     const mapped = mapClientToDevice(e.clientX, e.clientY);
     if (!mapped) return;
 
-    api.mirrorTouchEvent(serial, "up", mapped.devX, mapped.devY).catch(() => {});
-
     const distPx = Math.hypot(
       e.clientX - drag.startClientX,
       e.clientY - drag.startClientY
     );
+
+    if (monkeyAvailableRef.current) {
+      api.mirrorTouchEvent(serial, "up", mapped.devX, mapped.devY).catch(() => {
+        monkeyAvailableRef.current = false;
+      });
+    } else if (distPx < 12) {
+      api.sendTouchTap(serial, mapped.devX, mapped.devY).catch(() => {});
+    } else {
+      const durationMs = Math.max(
+        50,
+        Math.min(2000, Math.round(performance.now() - drag.startTime))
+      );
+      api
+        .sendTouchSwipe(
+          serial,
+          drag.startDevX,
+          drag.startDevY,
+          mapped.devX,
+          mapped.devY,
+          durationMs
+        )
+        .catch(() => {});
+    }
 
     if (distPx < 12) {
       pushRipple({ xPct: mapped.xPct, yPct: mapped.yPct, kind: "tap" });
@@ -738,6 +782,57 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
     api.sendKeyEvent(serial, keyCode).catch((err) => {
       addToast("error", `${label} failed: ${String(err)}`);
     });
+  };
+
+  const handleToggleRecord = async () => {
+    if (!serial || recordBusy) return;
+    if (!recording) {
+      setRecordBusy(true);
+      try {
+        const recId = await api.startScreenRecord(serial, maxSize, bitrate);
+        recordIdRef.current = recId;
+        setRecordSeconds(0);
+        setRecording(true);
+        addToast("info", "Screen recording started");
+      } catch (err) {
+        addToast("error", `Failed to start recording: ${String(err)}`);
+      } finally {
+        setRecordBusy(false);
+      }
+      return;
+    }
+
+    const recId = recordIdRef.current;
+    if (!recId) {
+      setRecording(false);
+      return;
+    }
+
+    setRecordBusy(true);
+    try {
+      const dest = await save({
+        defaultPath: "recording.mp4",
+        filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+      });
+      if (!dest) {
+        addToast("info", "Save cancelled — recording still active");
+        return;
+      }
+      recordIdRef.current = null;
+      setRecording(false);
+      await api.stopScreenRecord(recId, dest);
+      addToast("success", "Finalizing and saving MP4 recording…");
+    } catch (err) {
+      addToast("error", `Failed to stop recording: ${String(err)}`);
+    } finally {
+      setRecordBusy(false);
+    }
+  };
+
+  const formatRecordTime = (totalSec: number) => {
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, "0");
+    const ss = String(totalSec % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
   };
 
   const handleCapturePng = async () => {
@@ -846,8 +941,35 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Capture PNG + Stream Settings Popover */}
+        {/* Right: Screen Record + Capture PNG + Stream Settings Popover */}
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={!serial || recordBusy}
+            onClick={() => void handleToggleRecord()}
+            className={`h-7 px-2 rounded-md text-[11px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 ${
+              recording
+                ? "bg-rose-600 hover:bg-rose-500 border-rose-500 text-white shadow-sm"
+                : "bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200"
+            }`}
+            title={recording ? "Stop screen recording and save MP4" : "Start MP4 screen recording"}
+          >
+            {recordBusy ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : recording ? (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                <span className="font-mono tabular-nums">{formatRecordTime(recordSeconds)}</span>
+                <Square className="w-2.5 h-2.5 fill-current" />
+              </>
+            ) : (
+              <>
+                <span className="w-2 h-2 rounded-full bg-rose-500" />
+                <span>Rec</span>
+              </>
+            )}
+          </button>
+
           <button
             type="button"
             disabled={!serial || capturingPng}
@@ -960,6 +1082,7 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
       <div
         ref={stageRef}
         tabIndex={0}
+        data-mirror-stage="true"
         onKeyDown={handleStageKeyDown}
         onFocus={() => setKeyboardFocused(true)}
         onBlur={() => setKeyboardFocused(false)}
@@ -1024,6 +1147,34 @@ export const MirrorView: React.FC<MirrorViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Floating Stream Error Pill when a previous frame is still visible */}
+        {hasFrame && streamError && (
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[92%] px-3 py-1.5 rounded-full bg-rose-600/95 dark:bg-rose-950/95 border border-rose-400/50 text-white shadow-xl backdrop-blur flex items-center gap-2 text-[11px]">
+            <AlertCircle className="w-3.5 h-3.5 text-rose-200 shrink-0" />
+            <span className="truncate" title={streamError}>
+              {streamError}
+            </span>
+            {serial && (
+              <button
+                type="button"
+                onClick={() => void startStream()}
+                className="h-5 px-2 rounded-full bg-white/20 hover:bg-white/30 text-white font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+              >
+                <RotateCw className="w-2.5 h-2.5" />
+                <span>Retry</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setStreamError(null)}
+              className="p-0.5 rounded-full hover:bg-white/20 text-rose-100 cursor-pointer shrink-0"
+              title="Dismiss"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
 
         {/* Idle / Starting / Error Placeholder (no duplicate Start Mirror CTA) */}
         {!hasFrame && (

@@ -22,6 +22,7 @@ import {
   Loader2,
   MoreHorizontal,
   MousePointerClick,
+  PanelLeft,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -41,6 +42,7 @@ import type {
   LayoutNode,
   SnapshotMeta,
 } from "../types";
+import { DdmsProcessWindowTree } from "./DdmsProcessWindowTree";
 import { DdmsTreeCanvas } from "./DdmsTreeCanvas";
 import { SnapshotDiffView } from "./SnapshotDiffView";
 import { PopoverButton, useDockSerial } from "./ui/DockPrimitives";
@@ -175,6 +177,9 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   serial: propSerial,
 }) => {
   const addToast = useExplorerStore((s) => s.addToast);
+  const snapshotTick = useExplorerStore(
+    (s) => (s as unknown as { snapshotTick?: number }).snapshotTick ?? 0
+  );
   const serial = useDockSerial(propSerial);
 
   // Capture state (instant restore from cache per serial)
@@ -217,6 +222,9 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   const [activeWindows, setActiveWindows] = useState<ActiveAppWindow[]>([]);
   const [windowsLoading, setWindowsLoading] = useState(false);
   const [selectedWindowKey, setSelectedWindowKey] = useState<string>("top");
+  const [showProcessTree, setShowProcessTree] = useState(true);
+  const [includeScreenshot, setIncludeScreenshot] = useState(false);
+  const [processRefreshTick, setProcessRefreshTick] = useState(0);
   const [showScreenPreview, setShowScreenPreview] = useState(true);
   const [previewMode, setPreviewMode] = useState<"screen" | "wireframe">("screen");
 
@@ -368,7 +376,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
 
   useEffect(() => {
     void refreshSnapshots();
-  }, [refreshSnapshots]);
+  }, [refreshSnapshots, snapshotTick]);
 
   useEffect(() => {
     if (!serial) {
@@ -481,31 +489,11 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     [addToast]
   );
 
-  const handleCapture = useCallback(async () => {
-    if (!serial) {
-      addToast("error", "No connected device available");
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const selectedWin = activeWindows.find(
-        (w) => windowOptionKey(w) === selectedWindowKey
-      );
-      const res =
-        captureSource === "ddms"
-          ? selectedWin?.jdwpViewRoot
-            ? await api.ddmsDumpHierarchy(
-                serial,
-                Number(selectedWin.pid),
-                selectedWin.jdwpViewRoot
-              )
-            : await api.captureAppViewHierarchy(
-                serial,
-                selectedWin ? selectedWin.packageName : "top"
-              )
-          : await api.captureLayoutHierarchy(serial);
-      layoutCaptureCache.set(serial, res);
+  const applyCaptureResult = useCallback(
+    (res: LayoutCaptureResponse) => {
+      if (serial) {
+        layoutCaptureCache.set(serial, res);
+      }
       setCapture(res);
       setSelectedId(res.root.id);
       lastSvgHoverIdRef.current = null;
@@ -521,14 +509,172 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
       };
       walk(res.root);
       setExpandedIds(initialExpanded);
-    } catch (err) {
-      const msg = String(err);
-      setError(msg);
-      addToast("error", `Layout capture failed: ${msg}`);
-    } finally {
-      setLoading(false);
+    },
+    [serial]
+  );
+
+  const handleCapture = useCallback(
+    async (windowKeyOverride?: string, includeScreenOverride?: boolean) => {
+      if (!serial) {
+        addToast("error", "No connected device available");
+        return;
+      }
+      const effectiveWindowKey = windowKeyOverride ?? selectedWindowKey;
+      const effectiveIncludeScreen = includeScreenOverride ?? includeScreenshot;
+      setLoading(true);
+      setError(null);
+      try {
+        const selectedWin = activeWindows.find(
+          (w) => windowOptionKey(w) === effectiveWindowKey
+        );
+        const parsedPid = selectedWin ? Number(selectedWin.pid) : NaN;
+        const hasValidJdwpPid = Number.isFinite(parsedPid) && parsedPid > 0;
+        const res =
+          captureSource === "ddms"
+            ? selectedWin?.jdwpViewRoot && hasValidJdwpPid
+              ? await api.ddmsDumpHierarchyEx(
+                  serial,
+                  parsedPid,
+                  selectedWin.jdwpViewRoot,
+                  effectiveIncludeScreen
+                )
+              : await api.captureAppViewHierarchy(
+                  serial,
+                  selectedWin ? selectedWin.packageName : "top"
+                )
+            : await api.captureLayoutHierarchy(serial);
+        applyCaptureResult(res);
+      } catch (err) {
+        const msg = String(err);
+        setError(msg);
+        addToast("error", `Layout capture failed: ${msg}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      addToast,
+      serial,
+      captureSource,
+      activeWindows,
+      selectedWindowKey,
+      includeScreenshot,
+      applyCaptureResult,
+    ]
+  );
+
+  const handleSelectJdwpWindow = useCallback(
+    async (
+      pid: number,
+      viewRoot: string,
+      pkg: string,
+      withScreenOverride?: boolean
+    ) => {
+      if (!serial) {
+        addToast("error", "No connected device available");
+        return;
+      }
+      if (!Number.isFinite(pid) || pid <= 0) {
+        addToast("error", `Invalid JDWP PID for ${pkg}`);
+        return;
+      }
+      setCaptureSource("ddms");
+      setSelectedWindowKey(`jdwp:${pid}:${viewRoot}`);
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.ddmsDumpHierarchyEx(
+          serial,
+          pid,
+          viewRoot,
+          withScreenOverride ?? includeScreenshot
+        );
+        applyCaptureResult(res);
+      } catch (err) {
+        const msg = String(err);
+        setError(msg);
+        addToast("error", `JDWP dump failed for ${pkg}: ${msg}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [serial, includeScreenshot, applyCaptureResult, addToast]
+  );
+
+  const handleSelectDumpsysPackage = useCallback(
+    async (pkg: string) => {
+      if (!serial) {
+        addToast("error", "No connected device available");
+        return;
+      }
+      setCaptureSource("ddms");
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.captureAppViewHierarchy(serial, pkg);
+        applyCaptureResult(res);
+      } catch (err) {
+        const msg = String(err);
+        setError(msg);
+        addToast("error", `Hierarchy capture failed for ${pkg}: ${msg}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [serial, applyCaptureResult, addToast]
+  );
+
+  const handleForceGc = useCallback(
+    async (pid: number, pkg: string) => {
+      if (!serial) return;
+      if (!Number.isFinite(pid) || pid <= 0) {
+        addToast("error", `Invalid PID for ${pkg}`);
+        return;
+      }
+      try {
+        await api.ddmsForceGc(serial, pid);
+        addToast("success", `Triggered GC on ${pkg} (PID ${pid})`);
+      } catch (err) {
+        addToast("error", `Force GC failed for ${pkg}: ${String(err)}`);
+      }
+    },
+    [serial, addToast]
+  );
+
+  const handleKillPackage = useCallback(
+    async (pkg: string) => {
+      if (!serial || !pkg) return;
+      try {
+        await api.packageAction(serial, pkg, "force_stop");
+        addToast("success", `Force stopped ${pkg}`);
+        setProcessRefreshTick((t) => t + 1);
+        void refreshActiveWindows();
+      } catch (err) {
+        addToast("error", `Force stop failed for ${pkg}: ${String(err)}`);
+      }
+    },
+    [serial, addToast, refreshActiveWindows]
+  );
+
+  const handleCaptureWithScreen = useCallback(() => {
+    setIncludeScreenshot(true);
+    if (
+      capture?.source === "ddms-jdwp" &&
+      capture.jdwpPid != null &&
+      Number.isFinite(capture.jdwpPid) &&
+      capture.jdwpPid > 0 &&
+      capture.jdwpViewRoot
+    ) {
+      void handleSelectJdwpWindow(
+        capture.jdwpPid,
+        capture.jdwpViewRoot,
+        capture.activePackage,
+        true
+      );
+      return;
     }
-  }, [addToast, serial, captureSource, activeWindows, selectedWindowKey]);
+    void handleCapture(undefined, true);
+  }, [capture, handleSelectJdwpWindow, handleCapture]);
 
   // Close CaptureDisplay modal on Escape
   useEffect(() => {
@@ -543,10 +689,24 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   const isJdwpLive =
     capture?.source === "ddms-jdwp" &&
     capture.jdwpPid != null &&
+    Number.isFinite(capture.jdwpPid) &&
+    capture.jdwpPid > 0 &&
     Boolean(capture.jdwpViewRoot);
 
+  const hasScreenshot = Boolean(
+    capture?.screenshotBase64 && capture.screenshotBase64.trim().length > 0
+  );
+
   const getDdmsTarget = useCallback(() => {
-    if (!capture || capture.jdwpPid == null || !capture.jdwpViewRoot) return null;
+    if (
+      !capture ||
+      capture.jdwpPid == null ||
+      !Number.isFinite(capture.jdwpPid) ||
+      capture.jdwpPid <= 0 ||
+      !capture.jdwpViewRoot
+    ) {
+      return null;
+    }
     const targetNode = selectedNode ?? capture.root;
     const viewNodeKey = targetNode.viewHash
       ? `${targetNode.className}@${targetNode.viewHash}`
@@ -1566,8 +1726,24 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
 
         return (
           <div className="h-11 shrink-0 px-3 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex items-center justify-between gap-2">
-            {/* Left Zone (2 controls): Capture + Unified Target Picker */}
+            {/* Left Zone: Processes toggle (Tree Graph) + Capture + Unified Target Picker */}
             <div className="flex items-center gap-1.5 min-w-0">
+              {workspaceMode === "ddms_graph" && (
+                <button
+                  type="button"
+                  onClick={() => setShowProcessTree((v) => !v)}
+                  className={`h-7 px-2 rounded-md text-[11px] font-medium border flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
+                    showProcessTree
+                      ? "bg-indigo-500/12 border-indigo-500/35 text-indigo-600 dark:text-indigo-400"
+                      : "bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200/80 dark:hover:bg-zinc-800 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300"
+                  }`}
+                  title="Toggle DDMS Process & Window Explorer"
+                >
+                  <PanelLeft className="w-3.5 h-3.5" />
+                  <span>Processes</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 disabled={!serial || loading}
@@ -1672,6 +1848,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                             onClick={() => {
                               setSelectedWindowKey("top");
                               close();
+                              void handleCapture("top");
                             }}
                             className={`w-full px-2 py-1.5 text-left text-[10.5px] font-mono flex items-center justify-between gap-2 cursor-pointer transition-colors ${
                               selectedWindowKey === "top"
@@ -1694,6 +1871,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                                 onClick={() => {
                                   setSelectedWindowKey(key);
                                   close();
+                                  void handleCapture(key);
                                 }}
                                 className={`w-full px-2 py-1.5 text-left text-[10.5px] font-mono flex items-center justify-between gap-2 cursor-pointer transition-colors ${
                                   isSel
@@ -1932,6 +2110,27 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
             isWide ? "flex-row" : "flex-col"
           }`}
         >
+          {/* DDMS Process & Window Explorer Left Rail */}
+          {showProcessTree && (
+            <DdmsProcessWindowTree
+              serial={serial}
+              activePid={capture?.jdwpPid ?? null}
+              activeViewRoot={capture?.jdwpViewRoot ?? null}
+              activePackage={capture?.activePackage ?? null}
+              includeScreenshot={includeScreenshot}
+              onToggleIncludeScreenshot={() => setIncludeScreenshot((v) => !v)}
+              onSelectJdwpWindow={(pid, viewRoot, pkg) =>
+                void handleSelectJdwpWindow(pid, viewRoot, pkg)
+              }
+              onSelectDumpsysPackage={(pkg) =>
+                void handleSelectDumpsysPackage(pkg)
+              }
+              onForceGc={(pid, pkg) => void handleForceGc(pid, pkg)}
+              onKillPackage={(pkg) => void handleKillPackage(pkg)}
+              refreshTrigger={processRefreshTick}
+            />
+          )}
+
           {/* Optional Compact Screen / Wireframe LayoutViewer Side Strip */}
           {showScreenPreview && capture && (
             <div
@@ -1972,7 +2171,34 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
               </div>
 
               <div className="flex-1 min-h-0 w-full flex items-center justify-center">
-                {previewMode === "screen" ? (
+                {previewMode === "screen" && !hasScreenshot ? (
+                  <div className="w-full px-3 py-5 rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 bg-white/70 dark:bg-[#111114] flex flex-col items-center justify-center text-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-500">
+                      <Image className="w-4 h-4" />
+                    </div>
+                    <div className="text-[11px] font-medium text-zinc-700 dark:text-zinc-200 leading-snug">
+                      Pure DDMS Tree (no screen overlay)
+                    </div>
+                    <div className="flex flex-col gap-1.5 w-full">
+                      <button
+                        type="button"
+                        disabled={loading || !serial}
+                        onClick={handleCaptureWithScreen}
+                        className="h-7 px-2.5 rounded-md text-[10.5px] font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <Camera className="w-3 h-3" />
+                        <span>Capture with Screen</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode("wireframe")}
+                        className="h-6 px-2 rounded-md text-[10px] font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                      >
+                        View Wireframe
+                      </button>
+                    </div>
+                  </div>
+                ) : previewMode === "screen" ? (
                   <div className="relative inline-block">
                     <img
                       src={`data:image/png;base64,${capture.screenshotBase64}`}
@@ -2181,15 +2407,26 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                 transformOrigin: "center center",
               }}
             >
-              <img
-                src={`data:image/png;base64,${capture.screenshotBase64}`}
-                alt="Device layout capture"
-                draggable={false}
-                className="block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto rounded-lg shadow-xl border border-zinc-300 dark:border-zinc-800 bg-black"
-                style={{
-                  maxHeight: isWide ? "calc(100vh - 170px)" : "36vh",
-                }}
-              />
+              {hasScreenshot ? (
+                <img
+                  src={`data:image/png;base64,${capture.screenshotBase64}`}
+                  alt="Device layout capture"
+                  draggable={false}
+                  className="block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto rounded-lg shadow-xl border border-zinc-300 dark:border-zinc-800 bg-black"
+                  style={{
+                    maxHeight: isWide ? "calc(100vh - 170px)" : "36vh",
+                  }}
+                />
+              ) : (
+                <div
+                  className="block rounded-lg shadow-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#050507]"
+                  style={{
+                    aspectRatio: `${Math.max(1, capture.screenWidth)} / ${Math.max(1, capture.screenHeight)}`,
+                    height: isWide ? "min(calc(100vh - 170px), 640px)" : "36vh",
+                    maxWidth: "100%",
+                  }}
+                />
+              )}
 
               {/* Exact-Coordinate SVG Overlay */}
               <svg
@@ -2335,6 +2572,24 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                   <span>Capture Hierarchy</span>
                 </button>
               )}
+            </div>
+          )}
+
+          {/* Pure DDMS Tree Banner when no screenshot was captured */}
+          {capture && !hasScreenshot && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/92 dark:bg-[#111114]/92 backdrop-blur border border-zinc-200 dark:border-zinc-800 shadow-md text-[10.5px]">
+              <span className="text-zinc-600 dark:text-zinc-300 font-medium whitespace-nowrap">
+                Pure DDMS Tree (no screen overlay)
+              </span>
+              <button
+                type="button"
+                disabled={loading || !serial}
+                onClick={handleCaptureWithScreen}
+                className="h-5 px-2 rounded text-[10px] font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+              >
+                <Camera className="w-2.5 h-2.5" />
+                <span>Capture with Screen</span>
+              </button>
             </div>
           )}
 

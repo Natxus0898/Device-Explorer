@@ -605,7 +605,7 @@ pub async fn list_active_windows(serial: &str) -> AppResult<Vec<ActiveAppWindow>
         ddms::list_jdwp_windows(serial),
         run_shell(
             serial,
-            "dumpsys activity activities 2>/dev/null | grep -E 'ACTIVITY |mResumedActivity|topResumedActivity|Hist #'",
+            "dumpsys activity activities 2>/dev/null | grep -E 'ACTIVITY |mResumedActivity|topResumedActivity|Hist #'; dumpsys window windows 2>/dev/null | grep -E 'Window #' | head -n 40",
             false,
         ),
     );
@@ -652,11 +652,12 @@ pub async fn list_active_windows(serial: &str) -> AppResult<Vec<ActiveAppWindow>
 
 pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
     let (top_pkg, top_act) = parse_active_component(raw);
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut pkg_pids: HashMap<String, String> = HashMap::new();
     let mut windows: Vec<ActiveAppWindow> = Vec::new();
 
     if !top_pkg.is_empty() {
-        seen.insert(top_pkg.clone());
+        seen.insert((top_pkg.clone(), top_act.clone()));
         windows.push(ActiveAppWindow {
             package_name: top_pkg.clone(),
             activity_name: top_act.clone(),
@@ -671,37 +672,61 @@ pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
         let mut pid = String::new();
         for tok in trimmed.split_whitespace() {
             if let Some(p) = tok.strip_prefix("pid=") {
-                pid = p.trim_end_matches(|c: char| !c.is_ascii_digit()).to_string();
+                pid = p
+                    .trim_end_matches(|c: char| !c.is_ascii_digit())
+                    .to_string();
             }
         }
         for tok in trimmed.split(|c: char| c.is_whitespace() || c == '{' || c == '}') {
-            if let Some((pkg, act)) = tok.split_once('/') {
+            let cleaned = tok.trim_end_matches(|c: char| matches!(c, ':' | ',' | ')'));
+            if let Some((pkg, act)) = cleaned.split_once('/') {
                 if pkg.contains('.')
                     && !act.is_empty()
                     && !pkg.contains('=')
                     && !pkg.contains(':')
-                    && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                    && pkg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
                 {
                     let full_act = if act.starts_with('.') {
                         format!("{}{}", pkg, act)
                     } else {
                         act.to_string()
                     };
-                    if seen.insert(pkg.to_string()) {
+                    if !pid.is_empty() {
+                        pkg_pids.entry(pkg.to_string()).or_insert_with(|| pid.clone());
+                    }
+                    let resolved_pid = if !pid.is_empty() {
+                        pid.clone()
+                    } else {
+                        pkg_pids.get(pkg).cloned().unwrap_or_default()
+                    };
+                    let key = (pkg.to_string(), full_act.clone());
+                    if seen.insert(key) {
                         windows.push(ActiveAppWindow {
                             package_name: pkg.to_string(),
                             activity_name: full_act,
-                            pid: pid.clone(),
+                            pid: resolved_pid,
                             is_top: false,
                             jdwp_view_root: None,
                         });
                     } else if !pid.is_empty() {
-                        if let Some(existing) = windows.iter_mut().find(|w| w.package_name == pkg && w.pid.is_empty()) {
+                        if let Some(existing) = windows.iter_mut().find(|w| {
+                            w.package_name == pkg && w.activity_name == full_act && w.pid.is_empty()
+                        }) {
                             existing.pid = pid.clone();
                         }
                     }
                     break;
                 }
+            }
+        }
+    }
+
+    for w in &mut windows {
+        if w.pid.is_empty() {
+            if let Some(p) = pkg_pids.get(&w.package_name) {
+                w.pid = p.clone();
             }
         }
     }
@@ -1331,12 +1356,17 @@ TASK com.example.app id=42
   mResumedActivity: ActivityRecord{abc u0 com.android.settings/.Settings t1}
   ACTIVITY com.android.settings/.Settings 123 pid=9001
   ACTIVITY com.sec.android.app.launcher/.Launcher 456 pid=2200
+  Window #3 Window{a1b2c3d u0 com.android.settings/com.android.settings.SubSettings}:
 ";
         let wins = parse_active_windows(sample);
-        assert_eq!(wins.len(), 2);
+        assert_eq!(wins.len(), 3);
         assert_eq!(wins[0].package_name, "com.android.settings");
+        assert_eq!(wins[0].activity_name, "com.android.settings.Settings");
         assert!(wins[0].is_top);
         assert_eq!(wins[0].pid, "9001");
         assert_eq!(wins.get(1).unwrap().package_name, "com.sec.android.app.launcher");
+        assert_eq!(wins.get(2).unwrap().package_name, "com.android.settings");
+        assert_eq!(wins.get(2).unwrap().activity_name, "com.android.settings.SubSettings");
+        assert_eq!(wins.get(2).unwrap().pid, "9001");
     }
 }

@@ -4,9 +4,11 @@ import {
   ArrowUp,
   Folder,
   Loader2,
+  Radio,
   RefreshCw,
   ShieldAlert,
   Smartphone,
+  Trash2,
   Wifi,
   X,
 } from "lucide-react";
@@ -25,7 +27,13 @@ import {
   upsertBookmarkItem,
   useExplorerStore,
 } from "../store/useExplorerStore";
-import type { ConflictAction, FileEntry, LintHit } from "../types";
+import type {
+  ConflictAction,
+  FileEntry,
+  LintHit,
+  MdnsServiceInfo,
+  SavedWirelessEndpoint,
+} from "../types";
 
 const ModalBackdrop: React.FC<{
   onClose: () => void;
@@ -624,19 +632,22 @@ const SelectDirectoryModal: React.FC = () => {
     let cancelled = false;
     setSelectedPath(null);
     setLoading(true);
-    api
-      .listDirectory(modal.serial, cwd, modal.useRoot)
-      .then((res) => {
-        if (!cancelled) setDirs(res.entries.filter((e) => e.isDir));
-      })
-      .catch(() => {
-        if (!cancelled) setDirs([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const timer = window.setTimeout(() => {
+      api
+        .listDirectory(modal.serial, cwd, modal.useRoot)
+        .then((res) => {
+          if (!cancelled) setDirs(res.entries.filter((e) => e.isDir));
+        })
+        .catch(() => {
+          if (!cancelled) setDirs([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 220);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [modal, cwd]);
 
@@ -775,12 +786,16 @@ const PermissionLintModal: React.FC = () => {
   const [useRoot, setUseRoot] = useState(false);
   const [ignoreSystem, setIgnoreSystem] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [hasScanned, setHasScanned] = useState(false);
   const [hits, setHits] = useState<LintHit[]>([]);
 
   useEffect(() => {
-    if (open && activeTab) {
-      setRootPath(activeTab.path);
-      setUseRoot(activePanel?.useRoot ?? false);
+    if (open) {
+      setHasScanned(false);
+      if (activeTab) {
+        setRootPath(activeTab.path);
+        setUseRoot(activePanel?.useRoot ?? false);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -803,6 +818,7 @@ const PermissionLintModal: React.FC = () => {
         ignoreSystem
       );
       setHits(res);
+      setHasScanned(true);
     } catch (err) {
       addToast("error", `Lint failed: ${String(err)}`);
     } finally {
@@ -909,7 +925,7 @@ const PermissionLintModal: React.FC = () => {
               onChange={(e) => setIgnoreSystem(e.target.checked)}
               className="accent-indigo-600"
             />
-            <span>Ignore /proc, /sys, /dev</span>
+            <span>Ignore system partitions (/system, /vendor, /proc, ...)</span>
           </label>
         </div>
       </form>
@@ -919,6 +935,8 @@ const PermissionLintModal: React.FC = () => {
           <div className="py-12 text-center text-xs text-zinc-400">
             {scanning
               ? "Scanning filesystem permissions..."
+              : hasScanned
+              ? "0 security issues found"
               : "Run a scan to inspect world-writable paths and SUID binaries."}
           </div>
         ) : (
@@ -1084,8 +1102,8 @@ const ConfirmModal: React.FC = () => {
 
 /* ---------------- 9. CHMOD PERMISSIONS MODAL ---------------- */
 function parseInitialOctal(item: FileEntry): number {
-  if (item.mode && (item.mode & 0o777) !== 0) {
-    return item.mode & 0o777;
+  if (item.mode && (item.mode & 0o7777) !== 0) {
+    return item.mode & 0o7777;
   }
   const p = item.permissions;
   if (p && p.length >= 10) {
@@ -1093,13 +1111,19 @@ function parseInitialOctal(item: FileEntry): number {
     let val = 0;
     if (bits.charAt(0) === "r") val |= 0o400;
     if (bits.charAt(1) === "w") val |= 0o200;
-    if (bits.charAt(2) === "x" || bits.charAt(2) === "s") val |= 0o100;
+    if (bits.charAt(2) === "x") val |= 0o100;
+    else if (bits.charAt(2) === "s") val |= 0o4100;
+    else if (bits.charAt(2) === "S") val |= 0o4000;
     if (bits.charAt(3) === "r") val |= 0o040;
     if (bits.charAt(4) === "w") val |= 0o020;
-    if (bits.charAt(5) === "x" || bits.charAt(5) === "s") val |= 0o010;
+    if (bits.charAt(5) === "x") val |= 0o010;
+    else if (bits.charAt(5) === "s") val |= 0o2010;
+    else if (bits.charAt(5) === "S") val |= 0o2000;
     if (bits.charAt(6) === "r") val |= 0o004;
     if (bits.charAt(7) === "w") val |= 0o002;
-    if (bits.charAt(8) === "x" || bits.charAt(8) === "t") val |= 0o001;
+    if (bits.charAt(8) === "x") val |= 0o001;
+    else if (bits.charAt(8) === "t") val |= 0o1001;
+    else if (bits.charAt(8) === "T") val |= 0o1000;
     return val;
   }
   return item.isDir ? 0o755 : 0o644;
@@ -1121,7 +1145,7 @@ const ChmodModal: React.FC = () => {
     if (modal.open && modal.item) {
       const init = parseInitialOctal(modal.item);
       setBits(init);
-      setOctalText(`0${init.toString(8).padStart(3, "0")}`);
+      setOctalText(init.toString(8).padStart(4, "0"));
       setRecursive(false);
     }
   }, [modal]);
@@ -1131,9 +1155,9 @@ const ChmodModal: React.FC = () => {
   const panel = panels.find((p) => p.id === modal.panelId);
 
   const toggleBit = (mask: number) => {
-    const next = bits ^ mask;
+    const next = (bits & 0o7000) | ((bits ^ mask) & 0o0777);
     setBits(next);
-    setOctalText(`0${next.toString(8).padStart(3, "0")}`);
+    setOctalText(next.toString(8).padStart(4, "0"));
   };
 
   const handleOctalChange = (raw: string) => {
@@ -1142,7 +1166,7 @@ const ChmodModal: React.FC = () => {
     if (cleaned.length > 0) {
       const parsed = parseInt(cleaned, 8);
       if (!Number.isNaN(parsed)) {
-        setBits(parsed & 0o777);
+        setBits(parsed & 0o7777);
       }
     }
   };

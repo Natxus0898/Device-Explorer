@@ -1,10 +1,13 @@
 pub mod apk;
+pub mod capture;
 pub mod ddms;
 pub mod devices;
 pub mod devtools;
 pub mod layout;
 pub mod mirror;
+pub mod profiler;
 pub mod protocol;
 pub mod shell;
 pub mod snapshot;
 pub mod sync;
+pub mod tunnels;

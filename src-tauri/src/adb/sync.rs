@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
@@ -83,6 +83,40 @@ fn is_known_dir_symlink(name: &str) -> bool {
     )
 }
 
+async fn read_exact_cancellable<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel_token: &CancellationToken,
+) -> AppResult<()> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => Err(AppError::Cancelled),
+        res = reader.read_exact(buf) => {
+            res?;
+            Ok(())
+        }
+    }
+}
+
+async fn write_all_cancellable<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    cancel_token: &CancellationToken,
+) -> AppResult<()> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => Err(AppError::Cancelled),
+        res = writer.write_all(buf) => {
+            res?;
+            Ok(())
+        }
+    }
+}
+
+async fn send_sync_quit(stream: &mut TcpStream) {
+    let _ = stream.write_all(b"QUIT\0\0\0\0").await;
+}
+
 async fn send_sync_req(stream: &mut TcpStream, id: &[u8; 4], arg: &str) -> AppResult<()> {
     let bytes = arg.as_bytes();
     let mut header = [0u8; 8];
@@ -126,6 +160,8 @@ pub async fn stat_sync(serial: &str, path: &str) -> AppResult<Option<(u32, u64, 
     let mode = u32::from_le_bytes(payload[0..4].try_into().unwrap());
     let size = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as u64;
     let mtime = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as i64;
+
+    send_sync_quit(&mut stream).await;
 
     if mode == 0 && size == 0 && mtime == 0 {
         Ok(None)
@@ -197,6 +233,9 @@ pub async fn list_directory_sync(serial: &str, path: &str) -> AppResult<Vec<File
         }
     }
 
+    let mut raw = stream.into_inner();
+    send_sync_quit(&mut raw).await;
+
     Ok(entries)
 }
 
@@ -229,25 +268,21 @@ where
 
     let res: AppResult<u64> = async {
         loop {
-            if cancel_token.is_cancelled() {
-                return Err(AppError::Cancelled);
-            }
-
-            stream.read_exact(&mut id).await?;
+            read_exact_cancellable(&mut stream, &mut id, cancel_token).await?;
             match &id {
                 b"DATA" => {
-                    stream.read_exact(&mut len_buf).await?;
+                    read_exact_cancellable(&mut stream, &mut len_buf, cancel_token).await?;
                     let len = u32::from_le_bytes(len_buf) as usize;
                     if len > chunk_buf.len() {
                         chunk_buf.resize(len, 0);
                     }
-                    stream.read_exact(&mut chunk_buf[..len]).await?;
-                    file.write_all(&chunk_buf[..len]).await?;
+                    read_exact_cancellable(&mut stream, &mut chunk_buf[..len], cancel_token).await?;
+                    write_all_cancellable(&mut file, &chunk_buf[..len], cancel_token).await?;
                     total += len as u64;
                     progress_cb(len as u64);
                 }
                 b"DONE" => {
-                    let _ = stream.read_exact(&mut len_buf).await;
+                    let _ = read_exact_cancellable(&mut stream, &mut len_buf, cancel_token).await;
                     file.flush().await?;
                     return Ok(total);
                 }
@@ -265,7 +300,10 @@ where
     }
     .await;
 
-    if res.is_err() {
+    if res.is_ok() {
+        let mut raw = stream.into_inner();
+        send_sync_quit(&mut raw).await;
+    } else {
         drop(file);
         let _ = tokio::fs::remove_file(local_path).await;
     }
@@ -327,6 +365,9 @@ pub async fn pull_bytes_sync(
         }
     }
 
+    let mut raw = stream.into_inner();
+    send_sync_quit(&mut raw).await;
+
     Ok((out, truncated))
 }
 
@@ -367,15 +408,16 @@ where
 
     let res: AppResult<u64> = async {
         loop {
-            if cancel_token.is_cancelled() {
-                return Err(AppError::Cancelled);
-            }
-            let n = file.read(&mut buf[8..]).await?;
+            let n = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+                res = file.read(&mut buf[8..]) => res?,
+            };
             if n == 0 {
                 break;
             }
             buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-            stream.write_all(&buf[..8 + n]).await?;
+            write_all_cancellable(&mut stream, &buf[..8 + n], cancel_token).await?;
             total += n as u64;
             progress_cb(n as u64);
         }
@@ -383,15 +425,15 @@ where
         let mut done = [0u8; 8];
         done[0..4].copy_from_slice(b"DONE");
         done[4..8].copy_from_slice(&mtime.to_le_bytes());
-        stream.write_all(&done).await?;
+        write_all_cancellable(&mut stream, &done, cancel_token).await?;
         stream.flush().await?;
 
         let mut resp_id = [0u8; 4];
-        stream.read_exact(&mut resp_id).await?;
+        read_exact_cancellable(&mut stream, &mut resp_id, cancel_token).await?;
         match &resp_id {
             b"OKAY" => {
                 let mut zero = [0u8; 4];
-                let _ = stream.read_exact(&mut zero).await;
+                let _ = read_exact_cancellable(&mut stream, &mut zero, cancel_token).await;
                 Ok(total)
             }
             b"FAIL" => Err(read_sync_fail(&mut stream).await),
@@ -403,7 +445,9 @@ where
     }
     .await;
 
-    if res.is_err() {
+    if res.is_ok() {
+        send_sync_quit(&mut stream).await;
+    } else {
         drop(stream);
         delete_items_quiet(serial, &[remote_path.to_string()], false).await;
     }
@@ -429,7 +473,12 @@ where
     let mut src_stream = BufReader::with_capacity(128 * 1024, raw_src_stream);
 
     let mut dst_stream = open_sync_stream(dst_serial).await?;
-    let send_spec = format!("{},{}", dst_path, mode);
+    let send_mode = if mode & S_IFMT == 0 {
+        S_IFREG | (mode & 0o7777)
+    } else {
+        mode
+    };
+    let send_spec = format!("{},{}", dst_path, send_mode);
     send_sync_req(&mut dst_stream, b"SEND", &send_spec).await?;
 
     let mut id = [0u8; 4];
@@ -440,20 +489,27 @@ where
 
     let res: AppResult<u64> = async {
         loop {
-            if cancel_token.is_cancelled() {
-                return Err(AppError::Cancelled);
-            }
-            src_stream.read_exact(&mut id).await?;
+            read_exact_cancellable(&mut src_stream, &mut id, cancel_token).await?;
             match &id {
                 b"DATA" => {
-                    src_stream.read_exact(&mut len_buf).await?;
+                    read_exact_cancellable(&mut src_stream, &mut len_buf, cancel_token).await?;
                     let len = u32::from_le_bytes(len_buf) as usize;
                     let mut remaining = len;
                     while remaining > 0 {
                         let n = remaining.min(SYNC_DATA_MAX);
-                        src_stream.read_exact(&mut packet_buf[8..8 + n]).await?;
+                        read_exact_cancellable(
+                            &mut src_stream,
+                            &mut packet_buf[8..8 + n],
+                            cancel_token,
+                        )
+                        .await?;
                         packet_buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-                        dst_stream.write_all(&packet_buf[..8 + n]).await?;
+                        write_all_cancellable(
+                            &mut dst_stream,
+                            &packet_buf[..8 + n],
+                            cancel_token,
+                        )
+                        .await?;
                         remaining -= n;
                     }
 
@@ -461,19 +517,19 @@ where
                     progress_cb(len as u64);
                 }
                 b"DONE" => {
-                    let _ = src_stream.read_exact(&mut len_buf).await;
+                    let _ = read_exact_cancellable(&mut src_stream, &mut len_buf, cancel_token).await;
                     let mut done = [0u8; 8];
                     done[0..4].copy_from_slice(b"DONE");
                     done[4..8].copy_from_slice(&current_unix_u32().to_le_bytes());
-                    dst_stream.write_all(&done).await?;
+                    write_all_cancellable(&mut dst_stream, &done, cancel_token).await?;
                     dst_stream.flush().await?;
 
                     let mut resp_id = [0u8; 4];
-                    dst_stream.read_exact(&mut resp_id).await?;
+                    read_exact_cancellable(&mut dst_stream, &mut resp_id, cancel_token).await?;
                     match &resp_id {
                         b"OKAY" => {
                             let mut zero = [0u8; 4];
-                            let _ = dst_stream.read_exact(&mut zero).await;
+                            let _ = read_exact_cancellable(&mut dst_stream, &mut zero, cancel_token).await;
                             return Ok(total);
                         }
                         b"FAIL" => return Err(read_sync_fail(&mut dst_stream).await),
@@ -497,7 +553,11 @@ where
     }
     .await;
 
-    if res.is_err() {
+    if res.is_ok() {
+        let mut raw_src = src_stream.into_inner();
+        send_sync_quit(&mut raw_src).await;
+        send_sync_quit(&mut dst_stream).await;
+    } else {
         drop(dst_stream);
         delete_items_quiet(dst_serial, &[dst_path.to_string()], false).await;
     }
@@ -537,6 +597,7 @@ pub async fn push_bytes_sync(serial: &str, data: &[u8], remote_path: &str, mode:
         b"OKAY" => {
             let mut zero = [0u8; 4];
             let _ = stream.read_exact(&mut zero).await;
+            send_sync_quit(&mut stream).await;
             Ok(())
         }
         b"FAIL" => Err(read_sync_fail(&mut stream).await),

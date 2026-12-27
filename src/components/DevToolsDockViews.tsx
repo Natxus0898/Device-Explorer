@@ -4,7 +4,9 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownToLine,
   ArrowLeft,
+  ArrowLeftRight,
   Ban,
+  Bug,
   Camera,
   Check,
   ChevronDown,
@@ -12,16 +14,21 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileWarning,
   FolderOpen,
   Home,
   Info,
   Layers,
+  Link2,
   Loader2,
+  Lock,
   Monitor,
   Package,
   Pause,
   Play,
+  Plus,
   Power,
+  Radio,
   RefreshCw,
   RotateCcw,
   ScrollText,
@@ -39,15 +46,22 @@ import {
   Volume2,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { useExplorerStore } from "../store/useExplorerStore";
 import type {
+  IntentExtra,
+  IntentRequest,
   LogcatBatchEvent,
+  MdnsServiceInfo,
   PackageDetails,
   PackageInfo,
+  PackagePermission,
+  SavedWirelessEndpoint,
   ScreenshotResponse,
+  TunnelEntry,
 } from "../types";
 import {
   DockEmptyState,
@@ -574,25 +588,28 @@ export const LogcatDockView: React.FC = () => {
     setLines([]);
     if (serial) {
       try {
-        await api.clearLogcat(serial);
-        addToast("info", "Device logcat buffer cleared");
+        await api.clearLogcat(serial, buffer);
+        addToast("info", `Device logcat (${buffer}) buffer cleared`);
       } catch (err) {
         addToast("error", `Clear buffer failed: ${String(err)}`);
       }
     }
   };
 
-  const handleExportLog = () => {
+  const handleExportLog = async () => {
     if (filteredLines.length === 0) return;
     const content = filteredLines.map((l) => l.raw).join("\n");
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `logcat_${serial || "device"}_${buffer}.log`;
-    a.click();
-    URL.revokeObjectURL(url);
-    addToast("success", `Exported ${filteredLines.length} lines`);
+    const filePath = await save({
+      defaultPath: `logcat_${(serial || "device").replace(/[^a-zA-Z0-9_-]/g, "_")}_${buffer}.log`,
+      filters: [{ name: "Log File", extensions: ["log", "txt"] }],
+    });
+    if (!filePath) return;
+    try {
+      await api.exportTextFile(content, filePath);
+      addToast("success", `Exported ${filteredLines.length} lines`);
+    } catch (err) {
+      addToast("error", `Export failed: ${String(err)}`);
+    }
   };
 
   const handleCopyLogs = async () => {
@@ -765,7 +782,7 @@ export const LogcatDockView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={handleExportLog}
+              onClick={() => void handleExportLog()}
               disabled={filteredLines.length === 0}
               className="h-6 px-1.5 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               title="Export .log file"
@@ -856,12 +873,15 @@ export const LogcatDockView: React.FC = () => {
 type PkgFilter = "user" | "system" | "disabled" | "all";
 
 const packagesCache = new Map<string, PackageInfo[]>();
+const permissionsCache = new Map<string, PackagePermission[]>();
 
 export const AppsDockView: React.FC = () => {
   const serial = useDockSerial();
   const panels = useExplorerStore((s) => s.panels);
   const activePanelId = useExplorerStore((s) => s.activePanelId);
   const activePanel = panels.find((p) => p.id === activePanelId) ?? panels[0];
+  const serialPanel = panels.find((p) => p.serial === serial) ?? activePanel;
+  const serialUseRoot = serialPanel?.useRoot ?? false;
   const addToast = useExplorerStore((s) => s.addToast);
   const openConfirmModal = useExplorerStore((s) => s.openConfirmModal);
   const navigateToSearchHit = useExplorerStore((s) => s.navigateToSearchHit);
@@ -874,8 +894,13 @@ export const AppsDockView: React.FC = () => {
     serial ? packagesCache.get(serial) ?? [] : []
   );
   const [expandedPkg, setExpandedPkg] = useState<string | null>(null);
+  const [expandedTab, setExpandedTab] = useState<"info" | "permissions">("info");
   const [detailsMap, setDetailsMap] = useState<Record<string, PackageDetails>>({});
   const [loadingDetail, setLoadingDetail] = useState<string | null>(null);
+  const [permsMap, setPermsMap] = useState<Record<string, PackagePermission[]>>({});
+  const [loadingPerms, setLoadingPerms] = useState<string | null>(null);
+  const [permQuery, setPermQuery] = useState("");
+  const [togglingPerm, setTogglingPerm] = useState<string | null>(null);
   const [busyPkg, setBusyPkg] = useState<string | null>(null);
   const pkgScrollRef = useRef<HTMLDivElement>(null);
 
@@ -906,6 +931,8 @@ export const AppsDockView: React.FC = () => {
   useEffect(() => {
     setDetailsMap({});
     setExpandedPkg(null);
+    setExpandedTab("info");
+    setPermQuery("");
     if (!serial) {
       setAllPackages([]);
       return;
@@ -972,7 +999,7 @@ export const AppsDockView: React.FC = () => {
     const dest = await open({ directory: true, multiple: false });
     if (!dest || Array.isArray(dest)) return;
     try {
-      await api.downloadItems(serial, [pkg.apkPath], dest, activePanel?.useRoot ?? false);
+      await api.downloadItems(serial, [pkg.apkPath], dest, serialUseRoot);
     } catch (err) {
       addToast("error", `Pull APK failed: ${String(err)}`);
     }
@@ -988,6 +1015,55 @@ export const AppsDockView: React.FC = () => {
       addToast("error", `App info failed: ${String(err)}`);
     } finally {
       setLoadingDetail(null);
+    }
+  };
+
+  const handleLoadPermissions = async (pkgName: string, forceRefresh = false) => {
+    if (!serial) return;
+    const cacheKey = `${serial}|${pkgName}`;
+    if (!forceRefresh) {
+      const cached = permissionsCache.get(cacheKey);
+      if (cached) {
+        setPermsMap((prev) => ({ ...prev, [cacheKey]: cached }));
+        return;
+      }
+    }
+    setLoadingPerms(cacheKey);
+    try {
+      const perms = await api.getPackagePermissions(serial, pkgName);
+      permissionsCache.set(cacheKey, perms);
+      setPermsMap((prev) => ({ ...prev, [cacheKey]: perms }));
+    } catch (err) {
+      addToast("error", `Permissions failed: ${String(err)}`);
+    } finally {
+      setLoadingPerms((cur) => (cur === cacheKey ? null : cur));
+    }
+  };
+
+  const handleTogglePermission = async (
+    pkgName: string,
+    perm: PackagePermission
+  ) => {
+    if (!serial || !perm.isRuntime) return;
+    const cacheKey = `${serial}|${pkgName}`;
+    const nextGrant = !perm.granted;
+    setTogglingPerm(`${cacheKey}|${perm.name}`);
+    try {
+      await api.setPackagePermission(serial, pkgName, perm.name, nextGrant);
+      const current = permsMap[cacheKey] ?? permissionsCache.get(cacheKey) ?? [];
+      const updated = current.map((p) =>
+        p.name === perm.name ? { ...p, granted: nextGrant } : p
+      );
+      permissionsCache.set(cacheKey, updated);
+      setPermsMap((prev) => ({ ...prev, [cacheKey]: updated }));
+      addToast(
+        "success",
+        `${nextGrant ? "Granted" : "Revoked"} ${perm.name.split(".").pop()}`
+      );
+    } catch (err) {
+      addToast("error", `Permission update failed: ${String(err)}`);
+    } finally {
+      setTogglingPerm(null);
     }
   };
 
@@ -1091,6 +1167,8 @@ export const AppsDockView: React.FC = () => {
                     onClick={() => {
                       const next = isOpen ? null : pkg.packageName;
                       setExpandedPkg(next);
+                      setExpandedTab("info");
+                      setPermQuery("");
                       if (next) void handleLoadDetails(next);
                     }}
                     className="w-full px-3 py-2 flex items-center justify-between gap-2 hover:bg-zinc-100/80 dark:hover:bg-zinc-900/70 text-left cursor-pointer transition-colors"
@@ -1143,7 +1221,7 @@ export const AppsDockView: React.FC = () => {
                             onClick={() =>
                               navigateToSearchHit(
                                 serial,
-                                activePanel?.useRoot
+                                serialUseRoot
                                   ? `/data/data/${pkg.packageName}`
                                   : `/sdcard/Android/data/${pkg.packageName}`,
                                 true
@@ -1205,55 +1283,200 @@ export const AppsDockView: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* App Info Card */}
-                      <div className="rounded-md bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 p-2 text-[11px] space-y-1">
-                        <div className="flex items-center justify-between text-zinc-500 font-medium">
-                          <span className="flex items-center gap-1">
-                            <Info className="w-3 h-3 text-indigo-500" />
-                            App Info
-                          </span>
-                          {loadingDetail === pkg.packageName && (
+                      {/* 2-Tab Pill: Info | Permissions */}
+                      <div className="rounded-md bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 p-2 text-[11px] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="inline-flex items-center gap-0.5 p-0.5 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/70 dark:border-zinc-800">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedTab("info")}
+                              className={`h-5 px-2 rounded text-[10px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                                expandedTab === "info"
+                                  ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                              }`}
+                            >
+                              <Info className="w-2.5 h-2.5" />
+                              <span>Info</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExpandedTab("permissions");
+                                void handleLoadPermissions(pkg.packageName, false);
+                              }}
+                              className={`h-5 px-2 rounded text-[10px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                                expandedTab === "permissions"
+                                  ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                              }`}
+                            >
+                              <Shield className="w-2.5 h-2.5" />
+                              <span>Permissions</span>
+                            </button>
+                          </div>
+
+                          {expandedTab === "info" && loadingDetail === pkg.packageName && (
                             <Loader2 className="w-3 h-3 animate-spin text-indigo-500" />
                           )}
+                          {expandedTab === "permissions" && (
+                            <button
+                              type="button"
+                              disabled={loadingPerms === `${serial}|${pkg.packageName}`}
+                              onClick={() => void handleLoadPermissions(pkg.packageName, true)}
+                              className="h-5 px-1.5 rounded text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                              title="Refresh permissions"
+                            >
+                              <RefreshCw
+                                className={`w-2.5 h-2.5 ${
+                                  loadingPerms === `${serial}|${pkg.packageName}`
+                                    ? "animate-spin"
+                                    : ""
+                                }`}
+                              />
+                              <span>Refresh</span>
+                            </button>
+                          )}
                         </div>
-                        {detail ? (
-                          <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-0.5">
-                            <div>
-                              <span className="text-zinc-400">Version: </span>
-                              <span className="text-zinc-800 dark:text-zinc-200 font-mono">
-                                {detail.versionName || "—"} ({detail.versionCode || "—"})
-                              </span>
+
+                        {expandedTab === "info" ? (
+                          detail ? (
+                            <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-0.5">
+                              <div>
+                                <span className="text-zinc-400">Version: </span>
+                                <span className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                  {detail.versionName || "—"} ({detail.versionCode || "—"})
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-zinc-400">SDK: </span>
+                                <span className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                  {detail.minSdk || "?"} → {detail.targetSdk || "?"}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-zinc-400">UID: </span>
+                                <span className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                  {detail.uid || "—"}
+                                </span>
+                              </div>
+                              <div className="truncate" title={detail.installer}>
+                                <span className="text-zinc-400">Installer: </span>
+                                <span className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                  {detail.installer || "—"}
+                                </span>
+                              </div>
+                              <div className="col-span-2 truncate" title={detail.dataDir}>
+                                <span className="text-zinc-400">Data: </span>
+                                <span className="text-zinc-600 dark:text-zinc-300 font-mono">
+                                  {detail.dataDir || "—"}
+                                </span>
+                              </div>
                             </div>
-                            <div>
-                              <span className="text-zinc-400">SDK: </span>
-                              <span className="text-zinc-800 dark:text-zinc-200 font-mono">
-                                {detail.minSdk || "?"} → {detail.targetSdk || "?"}
-                              </span>
+                          ) : (
+                            <div className="text-zinc-400 font-mono truncate" title={pkg.apkPath}>
+                              {pkg.apkPath || "Loading metadata…"}
                             </div>
-                            <div>
-                              <span className="text-zinc-400">UID: </span>
-                              <span className="text-zinc-800 dark:text-zinc-200 font-mono">
-                                {detail.uid || "—"}
-                              </span>
+                          )
+                        ) : (() => {
+                          const cacheKey = `${serial}|${pkg.packageName}`;
+                          const allPerms = permsMap[cacheKey] ?? permissionsCache.get(cacheKey);
+                          const isLoadingPerms = loadingPerms === cacheKey;
+                          const pq = permQuery.trim().toLowerCase();
+                          const filteredPerms = (allPerms ?? []).filter((p) =>
+                            pq ? p.name.toLowerCase().includes(pq) : true
+                          );
+                          return (
+                            <div className="space-y-1.5">
+                              <div className="relative">
+                                <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                  type="text"
+                                  value={permQuery}
+                                  onChange={(e) => setPermQuery(e.target.value)}
+                                  placeholder="Filter permissions…"
+                                  className="w-full h-6 pl-6 pr-2 rounded text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                />
+                              </div>
+                              {isLoadingPerms && !allPerms ? (
+                                <div className="py-4 flex items-center justify-center gap-1.5 text-zinc-400">
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                                  <span>Loading permissions…</span>
+                                </div>
+                              ) : filteredPerms.length === 0 ? (
+                                <div className="py-3 text-center text-zinc-400">
+                                  {allPerms && allPerms.length > 0
+                                    ? "No permissions match filter."
+                                    : "No declared permissions found."}
+                                </div>
+                              ) : (
+                                <div className="max-h-56 overflow-y-auto divide-y divide-zinc-200/50 dark:divide-zinc-800/60">
+                                  {filteredPerms.map((perm) => {
+                                    const shortName = perm.name.replace(/^android\.permission\./, "");
+                                    const isToggling = togglingPerm === `${cacheKey}|${perm.name}`;
+                                    return (
+                                      <div
+                                        key={perm.name}
+                                        className="py-1.5 flex items-center justify-between gap-2"
+                                        title={perm.name}
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="font-mono text-[10.5px] text-zinc-800 dark:text-zinc-200 truncate">
+                                            {shortName}
+                                          </div>
+                                          {perm.flags.length > 0 && (
+                                            <div className="text-[9px] text-zinc-400 truncate">
+                                              {perm.flags.join(", ")}
+                                            </div>
+                                          )}
+                                        </div>
+                                        {perm.isRuntime ? (
+                                          <button
+                                            type="button"
+                                            role="switch"
+                                            aria-checked={perm.granted}
+                                            disabled={isToggling}
+                                            onClick={() =>
+                                              void handleTogglePermission(pkg.packageName, perm)
+                                            }
+                                            className={`relative w-8 h-4 rounded-full transition-colors cursor-pointer shrink-0 disabled:opacity-50 ${
+                                              perm.granted
+                                                ? "bg-emerald-500"
+                                                : "bg-zinc-300 dark:bg-zinc-700"
+                                            }`}
+                                            title={
+                                              perm.granted
+                                                ? "Revoke runtime permission"
+                                                : "Grant runtime permission"
+                                            }
+                                          >
+                                            <span
+                                              className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white shadow transition-transform ${
+                                                perm.granted ? "translate-x-4" : "translate-x-0"
+                                              }`}
+                                            />
+                                          </button>
+                                        ) : (
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded text-[9px] font-medium border flex items-center gap-0.5 shrink-0 ${
+                                              perm.granted
+                                                ? "bg-zinc-100 dark:bg-zinc-800/80 border-zinc-200 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400"
+                                                : "bg-zinc-100/60 dark:bg-zinc-900 border-zinc-200/70 dark:border-zinc-800 text-zinc-400"
+                                            }`}
+                                            title="Install-time permission (read-only)"
+                                          >
+                                            <Lock className="w-2.5 h-2.5" />
+                                            <span>{perm.granted ? "Install" : "Denied"}</span>
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
-                            <div className="truncate" title={detail.installer}>
-                              <span className="text-zinc-400">Installer: </span>
-                              <span className="text-zinc-800 dark:text-zinc-200 font-mono">
-                                {detail.installer || "—"}
-                              </span>
-                            </div>
-                            <div className="col-span-2 truncate" title={detail.dataDir}>
-                              <span className="text-zinc-400">Data: </span>
-                              <span className="text-zinc-600 dark:text-zinc-300 font-mono">
-                                {detail.dataDir || "—"}
-                              </span>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="text-zinc-400 font-mono truncate" title={pkg.apkPath}>
-                            {pkg.apkPath || "Loading metadata…"}
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     </div>
                   )}
@@ -1292,16 +1515,48 @@ const ActionChip: React.FC<{
 );
 
 /* ======================================================================
-   4. DEVICE TOOLS DOCK VIEW (Tabbed: Remote | Display | Wireless | Power)
+   4. DEVICE TOOLS DOCK VIEW (Remote | Intents | Network | Wireless | Display + Power Popover)
    ====================================================================== */
 
-type ToolsTab = "remote" | "display" | "wireless" | "power";
+type ToolsTab = "remote" | "intents" | "network" | "wireless" | "display";
 
 const TOOLS_TABS: { id: ToolsTab; label: string }[] = [
   { id: "remote", label: "Remote" },
-  { id: "display", label: "Display" },
+  { id: "intents", label: "Intents" },
+  { id: "network", label: "Network" },
   { id: "wireless", label: "Wireless" },
-  { id: "power", label: "Power" },
+  { id: "display", label: "Display" },
+];
+
+function normalizeTunnelSpec(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  if (/^\d+$/.test(s)) return `tcp:${s}`;
+  return s;
+}
+
+const INTENT_MODES: Array<{ id: IntentRequest["mode"]; label: string }> = [
+  { id: "activity", label: "Activity" },
+  { id: "broadcast", label: "Broadcast" },
+  { id: "service", label: "Service" },
+  { id: "fg_service", label: "FG Service" },
+];
+
+const TUNNEL_PRESETS: Array<{
+  label: string;
+  kind: "forward" | "reverse";
+  local: string;
+  remote: string;
+}> = [
+  { label: "Metro :8081", kind: "reverse", local: "tcp:8081", remote: "tcp:8081" },
+  { label: "Vite :5173", kind: "reverse", local: "tcp:5173", remote: "tcp:5173" },
+  { label: "API :3000", kind: "reverse", local: "tcp:3000", remote: "tcp:3000" },
+  {
+    label: "Chrome DevTools :9222",
+    kind: "forward",
+    local: "tcp:9222",
+    remote: "localabstract:chrome_devtools_remote",
+  },
 ];
 
 export const ToolsDockView: React.FC = () => {
@@ -1309,6 +1564,7 @@ export const ToolsDockView: React.FC = () => {
   const addToast = useExplorerStore((s) => s.addToast);
   const openConfirmModal = useExplorerStore((s) => s.openConfirmModal);
   const refreshDevices = useExplorerStore((s) => s.refreshDevices);
+  const devices = useExplorerStore((s) => s.devices);
 
   const [activeTab, setActiveTab] = useState<ToolsTab>("remote");
   const [shot, setShot] = useState<ScreenshotResponse | null>(null);
@@ -1319,8 +1575,86 @@ export const ToolsDockView: React.FC = () => {
   const [deepLink, setDeepLink] = useState("");
   const [wmSize, setWmSize] = useState("");
   const [wmDensity, setWmDensity] = useState("");
-  const [wirelessAddr, setWirelessAddr] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  // Intents Lab state
+  const [intentMode, setIntentMode] = useState<IntentRequest["mode"]>("activity");
+  const [intentAction, setIntentAction] = useState("android.intent.action.VIEW");
+  const [intentUri, setIntentUri] = useState("");
+  const [intentMime, setIntentMime] = useState("");
+  const [intentPkg, setIntentPkg] = useState("");
+  const [intentComp, setIntentComp] = useState("");
+  const [intentCat, setIntentCat] = useState("");
+  const [intentUseRoot, setIntentUseRoot] = useState(false);
+  const [intentExtras, setIntentExtras] = useState<IntentExtra[]>([]);
+  const [intentOutput, setIntentOutput] = useState<string | null>(null);
+
+  // Network / Tunnels state
+  const [tunnelKind, setTunnelKind] = useState<"forward" | "reverse">("reverse");
+  const [tunnelLocal, setTunnelLocal] = useState("tcp:8081");
+  const [tunnelRemote, setTunnelRemote] = useState("tcp:8081");
+  const [tunnels, setTunnels] = useState<TunnelEntry[]>([]);
+  const [loadingTunnels, setLoadingTunnels] = useState(false);
+
+  // Wireless Pro state
+  const [wirelessAddr, setWirelessAddr] = useState("");
+  const [pairAddr, setPairAddr] = useState("");
+  const [pairCode, setPairCode] = useState("");
+  const [mdnsServices, setMdnsServices] = useState<MdnsServiceInfo[]>([]);
+  const [scanningMdns, setScanningMdns] = useState(false);
+  const [savedEndpoints, setSavedEndpoints] = useState<SavedWirelessEndpoint[]>([]);
+  const [loadingEndpoints, setLoadingEndpoints] = useState(false);
+
+  // Diagnostics state (Display tab)
+  const [anrText, setAnrText] = useState<string | null>(null);
+
+  const activeDevice = useMemo(
+    () => devices.find((d) => d.serial === serial),
+    [devices, serial]
+  );
+
+  const fetchTunnels = useCallback(
+    async (targetSerial = serial) => {
+      if (!targetSerial) {
+        setTunnels([]);
+        return;
+      }
+      setLoadingTunnels(true);
+      try {
+        const list = await api.listTunnels(targetSerial);
+        setTunnels(list);
+      } catch (err) {
+        addToast("error", `List tunnels failed: ${String(err)}`);
+      } finally {
+        setLoadingTunnels(false);
+      }
+    },
+    [serial, addToast]
+  );
+
+  const fetchSavedEndpoints = useCallback(async () => {
+    setLoadingEndpoints(true);
+    try {
+      const list = await api.listWirelessEndpoints();
+      setSavedEndpoints(list);
+    } catch {
+      // ignore initial load error
+    } finally {
+      setLoadingEndpoints(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "network" && serial) {
+      void fetchTunnels(serial);
+    }
+  }, [activeTab, serial, fetchTunnels]);
+
+  useEffect(() => {
+    if (activeTab === "wireless") {
+      void fetchSavedEndpoints();
+    }
+  }, [activeTab, fetchSavedEndpoints]);
 
   const runControl = async (action: string, arg?: string, successMsg?: string) => {
     if (!serial) {
@@ -1380,6 +1714,146 @@ export const ToolsDockView: React.FC = () => {
     }
   };
 
+  // Intents Lab handlers
+  const applyIntentPreset = (preset: "settings" | "app_details" | "open_url" | "broadcast") => {
+    setIntentOutput(null);
+    setIntentMime("");
+    setIntentCat("");
+    setIntentExtras([]);
+    if (preset === "settings") {
+      setIntentMode("activity");
+      setIntentAction("android.settings.SETTINGS");
+      setIntentUri("");
+      setIntentPkg("");
+      setIntentComp("");
+    } else if (preset === "app_details") {
+      setIntentMode("activity");
+      setIntentAction("android.settings.APPLICATION_DETAILS_SETTINGS");
+      setIntentUri("package:com.android.settings");
+      setIntentPkg("");
+      setIntentComp("");
+    } else if (preset === "open_url") {
+      setIntentMode("activity");
+      setIntentAction("android.intent.action.VIEW");
+      setIntentUri("https://developer.android.com");
+      setIntentPkg("");
+      setIntentComp("");
+    } else {
+      setIntentMode("broadcast");
+      setIntentAction("com.example.ACTION_DEBUG_EVENT");
+      setIntentUri("");
+      setIntentPkg("");
+      setIntentComp("");
+      setIntentExtras([{ kind: "string", key: "source", value: "device_explorer" }]);
+    }
+  };
+
+  const handleSendIntent = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!serial) {
+      addToast("error", "No connected device");
+      return;
+    }
+    setBusyAction("send_intent");
+    setIntentOutput(null);
+    try {
+      const req: IntentRequest = {
+        mode: intentMode,
+        action: intentAction.trim(),
+        uri: intentUri.trim(),
+        mimeType: intentMime.trim(),
+        packageName: intentPkg.trim(),
+        component: intentComp.trim(),
+        category: intentCat.trim(),
+        extras: intentExtras.filter((ex) => ex.key.trim().length > 0),
+        useRoot: intentUseRoot,
+      };
+      const out = await api.sendIntent(serial, req);
+      setIntentOutput(out || "(Intent dispatched with no output)");
+      addToast("success", "Intent dispatched");
+    } catch (err) {
+      const msg = String(err);
+      setIntentOutput(msg);
+      addToast("error", `Intent failed: ${msg}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Network / Tunnels handlers
+  const handleAddTunnel = async (
+    kind: "forward" | "reverse",
+    localRaw: string,
+    remoteRaw: string
+  ) => {
+    if (!serial) return;
+    const local = normalizeTunnelSpec(localRaw);
+    const remote = normalizeTunnelSpec(remoteRaw);
+    if (!local || !remote) {
+      addToast("info", "Enter both local and remote tunnel specs");
+      return;
+    }
+    setBusyAction("add_tunnel");
+    try {
+      await api.addTunnel(serial, kind, local, remote);
+      addToast("success", `Added ${kind} tunnel ${local} ↔ ${remote}`);
+      await fetchTunnels(serial);
+    } catch (err) {
+      addToast("error", `Add tunnel failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRemoveTunnel = async (t: TunnelEntry) => {
+    if (!serial) return;
+    setBusyAction(`rm_${t.kind}_${t.local}_${t.remote}`);
+    try {
+      const spec = t.kind === "forward" ? t.local : t.remote;
+      await api.removeTunnel(serial, t.kind, spec);
+      addToast("info", `Removed ${t.kind} tunnel`);
+      await fetchTunnels(serial);
+    } catch (err) {
+      addToast("error", `Remove tunnel failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearAllTunnels = async () => {
+    if (!serial) return;
+    setBusyAction("clear_tunnels");
+    try {
+      await Promise.allSettled([
+        api.clearAllTunnels(serial, "forward"),
+        api.clearAllTunnels(serial, "reverse"),
+      ]);
+      addToast("info", "Cleared all active tunnels");
+      await fetchTunnels(serial);
+    } catch (err) {
+      addToast("error", `Clear tunnels failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Wireless ADB Pro handlers
+  const handlePromoteUsbToWifi = async () => {
+    if (!serial) return;
+    setBusyAction("promote_wifi");
+    try {
+      const addr = await api.promoteUsbToWifi(serial, 5555);
+      if (addr) setWirelessAddr(addr);
+      addToast("success", `Promoted to Wi-Fi: ${addr || "port 5555"}`);
+      await refreshDevices();
+      await fetchSavedEndpoints();
+    } catch (err) {
+      addToast("error", `USB → Wi-Fi failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleGetIp = async () => {
     if (!serial) return;
     setBusyAction("get_ip");
@@ -1411,14 +1885,15 @@ export const ToolsDockView: React.FC = () => {
     }
   };
 
-  const handleConnectWireless = async () => {
-    const addr = wirelessAddr.trim();
+  const handleConnectWireless = async (overrideAddr?: string) => {
+    const addr = (overrideAddr ?? wirelessAddr).trim();
     if (!addr) return;
     setBusyAction("connect");
     try {
       const msg = await api.wirelessAdbConnect(addr);
       addToast("success", msg || `Connected to ${addr}`);
       await refreshDevices();
+      await fetchSavedEndpoints();
     } catch (err) {
       addToast("error", `Connect failed: ${String(err)}`);
     } finally {
@@ -1438,6 +1913,120 @@ export const ToolsDockView: React.FC = () => {
       addToast("error", `Disconnect failed: ${String(err)}`);
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handlePairWireless = async () => {
+    const addr = pairAddr.trim();
+    const code = pairCode.trim();
+    if (!addr || !code) return;
+    setBusyAction("pair");
+    try {
+      const msg = await api.wirelessAdbPair(addr, code);
+      addToast("success", msg || `Paired with ${addr}`);
+      setPairCode("");
+    } catch (err) {
+      addToast("error", `Pairing failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleScanMdns = async () => {
+    setScanningMdns(true);
+    try {
+      const list = await api.listMdnsServices();
+      setMdnsServices(list);
+      if (list.length === 0) {
+        addToast("info", "No nearby mDNS ADB services found");
+      }
+    } catch (err) {
+      addToast("error", `mDNS scan failed: ${String(err)}`);
+    } finally {
+      setScanningMdns(false);
+    }
+  };
+
+  const handleToggleAutoReconnect = async (ep: SavedWirelessEndpoint) => {
+    try {
+      const updated = await api.saveWirelessEndpoint({
+        ...ep,
+        autoReconnect: !ep.autoReconnect,
+      });
+      setSavedEndpoints(updated);
+    } catch (err) {
+      addToast("error", `Update endpoint failed: ${String(err)}`);
+    }
+  };
+
+  const handleReconnectEndpoint = async (addr: string) => {
+    setBusyAction(`reconn_${addr}`);
+    try {
+      const msg = await api.reconnectWirelessEndpoint(addr);
+      addToast("success", msg || `Reconnected ${addr}`);
+      await refreshDevices();
+    } catch (err) {
+      addToast("error", `Reconnect failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRemoveEndpoint = async (addr: string) => {
+    try {
+      const updated = await api.removeWirelessEndpoint(addr);
+      setSavedEndpoints(updated);
+      addToast("info", `Removed ${addr}`);
+    } catch (err) {
+      addToast("error", `Remove endpoint failed: ${String(err)}`);
+    }
+  };
+
+  // Diagnostics handlers
+  const handleCaptureBugreport = async () => {
+    if (!serial) return;
+    const dest = await save({
+      defaultPath: `bugreport_${serial.replace(/[^a-zA-Z0-9_-]/g, "_")}_${Date.now()}.zip`,
+      filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+    });
+    if (!dest) return;
+    setBusyAction("bugreport");
+    try {
+      await api.captureBugreport(serial, dest);
+      addToast("success", "Capturing bugreport (.zip) in background…");
+    } catch (err) {
+      addToast("error", `Bugreport failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePullLatestAnr = async () => {
+    if (!serial) return;
+    setBusyAction("anr");
+    try {
+      const trace = await api.pullLatestAnr(serial);
+      setAnrText(trace || "(Empty ANR trace)");
+      addToast("success", "Pulled latest ANR trace");
+    } catch (err) {
+      addToast("error", `Pull ANR failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveAnr = async () => {
+    if (!anrText) return;
+    const dest = await save({
+      defaultPath: `anr_${(serial || "device").replace(/[^a-zA-Z0-9_-]/g, "_")}_${Date.now()}.txt`,
+      filters: [{ name: "Text File", extensions: ["txt", "log"] }],
+    });
+    if (!dest) return;
+    try {
+      await api.exportTextFile(anrText, dest);
+      addToast("success", "Saved ANR trace");
+    } catch (err) {
+      addToast("error", `Save ANR failed: ${String(err)}`);
     }
   };
 
@@ -1466,15 +2055,15 @@ export const ToolsDockView: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col">
-      {/* 4-Tab Segmented Switcher */}
-      <div className="p-2.5 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#111114]">
-        <div className="grid grid-cols-4 gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
+      {/* 5-Tab Segmented Switcher + Power PopoverButton */}
+      <div className="p-2.5 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#111114] flex items-center gap-1.5">
+        <div className="flex-1 min-w-0 grid grid-cols-5 gap-0.5 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
           {TOOLS_TABS.map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`h-6 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`h-6 rounded text-[10.5px] font-medium transition-colors cursor-pointer truncate px-1 ${
                 activeTab === t.id
                   ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
                   : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
@@ -1484,6 +2073,43 @@ export const ToolsDockView: React.FC = () => {
             </button>
           ))}
         </div>
+
+        <PopoverButton
+          align="right"
+          widthClass="w-52"
+          disabled={!serial}
+          title="Power & Reboot options"
+          buttonClassName="h-7 px-2 rounded-md text-[11px] font-medium bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+          trigger={() => (
+            <>
+              <Power className="w-3 h-3" />
+              <span className="hidden @[400px]/dock:inline">Power</span>
+            </>
+          )}
+        >
+          {(close) => (
+            <div className="p-2 space-y-1.5">
+              <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                Reboot Device
+              </div>
+              {(["normal", "recovery", "bootloader", "fastboot"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={!serial}
+                  onClick={() => {
+                    close();
+                    confirmReboot(mode);
+                  }}
+                  className="w-full h-7 px-2.5 rounded-md text-left text-xs font-medium capitalize text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition-colors cursor-pointer flex items-center justify-between"
+                >
+                  <span>Reboot {mode}</span>
+                  <Power className="w-3 h-3 opacity-70" />
+                </button>
+              ))}
+            </div>
+          )}
+        </PopoverButton>
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 flex flex-col">
@@ -1650,163 +2276,831 @@ export const ToolsDockView: React.FC = () => {
           )
         )}
 
-        {/* TAB 2: DISPLAY & DEBUG */}
+        {/* TAB 2: INTENTS, DEEP LINKS & BROADCAST LAB */}
+        {activeTab === "intents" && (
+          !serial ? (
+            <DockEmptyState
+              icon={<Send className="w-5 h-5" />}
+              title="No Device Connected"
+              description="Connect an Android device to dispatch Activities, Broadcasts, Services, and typed Extras."
+            />
+          ) : (
+            <form onSubmit={(e) => void handleSendIntent(e)} className="space-y-3">
+              <div className={cardCls}>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                    <Send className="w-3.5 h-3.5 text-indigo-500" />
+                    <span>Intent &amp; Broadcast Lab</span>
+                  </div>
+                  <label className="flex items-center gap-1 text-[11px] text-zinc-500 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={intentUseRoot}
+                      onChange={(e) => setIntentUseRoot(e.target.checked)}
+                      className="rounded border-zinc-300 dark:border-zinc-700 accent-amber-500"
+                    />
+                    <span>su</span>
+                  </label>
+                </div>
+
+                {/* Mode Selector */}
+                <div className="grid grid-cols-4 gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
+                  {INTENT_MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setIntentMode(m.id)}
+                      className={`h-6 rounded text-[10.5px] font-medium transition-colors cursor-pointer ${
+                        intentMode === m.id
+                          ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                          : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 1-Click Presets */}
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] text-zinc-400 mr-0.5">Presets:</span>
+                  <button
+                    type="button"
+                    onClick={() => applyIntentPreset("settings")}
+                    className="h-5 px-1.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 hover:bg-indigo-500/15 hover:text-indigo-600 dark:hover:text-indigo-400 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                  >
+                    Settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyIntentPreset("app_details")}
+                    className="h-5 px-1.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 hover:bg-indigo-500/15 hover:text-indigo-600 dark:hover:text-indigo-400 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                  >
+                    App Details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyIntentPreset("open_url")}
+                    className="h-5 px-1.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 hover:bg-indigo-500/15 hover:text-indigo-600 dark:hover:text-indigo-400 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                  >
+                    Open URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyIntentPreset("broadcast")}
+                    className="h-5 px-1.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 hover:bg-indigo-500/15 hover:text-indigo-600 dark:hover:text-indigo-400 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                  >
+                    Custom Broadcast
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <input
+                    type="text"
+                    value={intentAction}
+                    onChange={(e) => setIntentAction(e.target.value)}
+                    placeholder="Action (e.g. android.intent.action.VIEW)"
+                    className={`${inputCls} font-mono`}
+                  />
+                  <input
+                    type="text"
+                    value={intentUri}
+                    onChange={(e) => setIntentUri(e.target.value)}
+                    placeholder="Data URI (e.g. https://… or package:com.app)"
+                    className={`${inputCls} font-mono`}
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={intentPkg}
+                      onChange={(e) => setIntentPkg(e.target.value)}
+                      placeholder="Package (optional)"
+                      className={`${inputCls} font-mono`}
+                    />
+                    <input
+                      type="text"
+                      value={intentComp}
+                      onChange={(e) => setIntentComp(e.target.value)}
+                      placeholder="Component (pkg/.Act)"
+                      className={`${inputCls} font-mono`}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={intentCat}
+                      onChange={(e) => setIntentCat(e.target.value)}
+                      placeholder="Category (optional)"
+                      className={`${inputCls} font-mono`}
+                    />
+                    <input
+                      type="text"
+                      value={intentMime}
+                      onChange={(e) => setIntentMime(e.target.value)}
+                      placeholder="MIME Type (optional)"
+                      className={`${inputCls} font-mono`}
+                    />
+                  </div>
+                </div>
+
+                {/* Typed Extras */}
+                <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-zinc-500">Extras</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setIntentExtras((prev) => [
+                          ...prev,
+                          { kind: "string", key: "", value: "" },
+                        ])
+                      }
+                      className="h-5 px-1.5 rounded text-[10px] font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Extra</span>
+                    </button>
+                  </div>
+
+                  {intentExtras.map((ex, idx) => (
+                    <div key={idx} className="flex items-center gap-1">
+                      <select
+                        value={ex.kind}
+                        onChange={(e) => {
+                          const kind = e.target.value as IntentExtra["kind"];
+                          setIntentExtras((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, kind } : item))
+                          );
+                        }}
+                        className="h-7 px-1.5 rounded-md text-[10.5px] font-mono bg-zinc-50 dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 shrink-0"
+                      >
+                        <option value="string">str</option>
+                        <option value="int">int</option>
+                        <option value="bool">bool</option>
+                        <option value="float">float</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={ex.key}
+                        onChange={(e) => {
+                          const key = e.target.value;
+                          setIntentExtras((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, key } : item))
+                          );
+                        }}
+                        placeholder="key"
+                        className={`${inputCls} font-mono flex-1 min-w-0`}
+                      />
+                      <input
+                        type="text"
+                        value={ex.value}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setIntentExtras((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, value } : item))
+                          );
+                        }}
+                        placeholder="value"
+                        className={`${inputCls} font-mono flex-1 min-w-0`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setIntentExtras((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="h-7 w-7 rounded-md flex items-center justify-center text-zinc-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        title="Remove extra"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={!serial || busyAction === "send_intent"}
+                  className="w-full h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {busyAction === "send_intent" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>Send Intent</span>
+                </button>
+
+                {intentOutput !== null && (
+                  <div className="rounded-md bg-zinc-50 dark:bg-[#0e0e11] border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                    <div className="px-2 py-1 border-b border-zinc-200/70 dark:border-zinc-800/70 flex items-center justify-between text-[10px] text-zinc-500">
+                      <span>Output</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(intentOutput);
+                          addToast("success", "Copied output");
+                        }}
+                        className="hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                      </button>
+                    </div>
+                    <pre className="p-2 text-[10.5px] font-mono text-zinc-700 dark:text-zinc-200 whitespace-pre-wrap break-all max-h-36 overflow-y-auto">
+                      {intentOutput}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </form>
+          )
+        )}
+
+        {/* TAB 3: NETWORK (PORT FORWARDING & REVERSE TUNNELS) */}
+        {activeTab === "network" && (
+          !serial ? (
+            <DockEmptyState
+              icon={<ArrowLeftRight className="w-5 h-5" />}
+              title="No Device Connected"
+              description="Connect an Android device to create TCP port forwards (PC → Device) and reverse tunnels (Device → PC)."
+            />
+          ) : (
+            <>
+              <div className={cardCls}>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Port Forwarding &amp; Reverse Tunnels</span>
+                </div>
+
+                {/* Forward / Reverse Toggle */}
+                <div className="grid grid-cols-2 gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setTunnelKind("forward")}
+                    className={`h-6 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      tunnelKind === "forward"
+                        ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    Forward (PC → Device)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTunnelKind("reverse")}
+                    className={`h-6 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      tunnelKind === "reverse"
+                        ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    Reverse (Device → PC)
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleAddTunnel(tunnelKind, tunnelLocal, tunnelRemote);
+                  }}
+                  className="space-y-1.5"
+                >
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-zinc-400 mb-0.5">
+                        PC (Local)
+                      </label>
+                      <input
+                        type="text"
+                        value={tunnelLocal}
+                        onChange={(e) => setTunnelLocal(e.target.value)}
+                        placeholder="tcp:8081"
+                        className={`${inputCls} font-mono`}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-zinc-400 mb-0.5">
+                        Device (Remote)
+                      </label>
+                      <input
+                        type="text"
+                        value={tunnelRemote}
+                        onChange={(e) => setTunnelRemote(e.target.value)}
+                        placeholder="tcp:8081"
+                        className={`${inputCls} font-mono`}
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!serial || busyAction === "add_tunnel"}
+                    className="w-full h-7 px-3 rounded-md text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {busyAction === "add_tunnel" ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      Add {tunnelKind === "forward" ? "Forward" : "Reverse"} Tunnel
+                    </span>
+                  </button>
+                </form>
+
+                {/* 1-Click Developer Presets */}
+                <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-1.5">
+                  <div className="text-[10px] font-medium text-zinc-400">
+                    Developer Presets
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {TUNNEL_PRESETS.map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleAddTunnel(p.kind, p.local, p.remote)}
+                        className={`${smallBtn} justify-between px-2`}
+                        title={`${p.kind}: ${p.local} ↔ ${p.remote}`}
+                      >
+                        <span className="truncate">{p.label}</span>
+                        <span className="text-[9px] font-mono uppercase opacity-60 shrink-0">
+                          {p.kind === "reverse" ? "REV" : "FWD"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Active Tunnels List */}
+              <div className={cardCls}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                    Active Tunnels ({tunnels.length})
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={loadingTunnels}
+                      onClick={() => void fetchTunnels(serial)}
+                      className="h-6 px-1.5 rounded text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
+                      title="Refresh active tunnels"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${loadingTunnels ? "animate-spin" : ""}`}
+                      />
+                    </button>
+                    {tunnels.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={busyAction === "clear_tunnels"}
+                        onClick={() => void handleClearAllTunnels()}
+                        className="h-6 px-2 rounded text-[10.5px] font-medium bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 cursor-pointer disabled:opacity-40"
+                      >
+                        Clear All
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {tunnels.length === 0 ? (
+                  <div className="py-4 text-center text-[11px] text-zinc-400">
+                    No active port forwards or reverse tunnels.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-zinc-200/60 dark:divide-zinc-800/60">
+                    {tunnels.map((t, idx) => (
+                      <div
+                        key={`${t.kind}-${t.local}-${t.remote}-${idx}`}
+                        className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase shrink-0 ${
+                              t.kind === "forward"
+                                ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                                : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                            }`}
+                          >
+                            {t.kind === "forward" ? "FWD" : "REV"}
+                          </span>
+                          <span className="font-mono text-zinc-700 dark:text-zinc-200 truncate">
+                            {t.kind === "forward"
+                              ? `${t.local} → ${t.remote}`
+                              : `${t.remote} → ${t.local}`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRemoveTunnel(t)}
+                          className="p-1 rounded text-zinc-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0 disabled:opacity-40"
+                          title="Remove tunnel"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )
+        )}
+
+        {/* TAB 4: WIRELESS ADB PRO (Always usable even with 0 USB devices) */}
+        {activeTab === "wireless" && (
+          <>
+            {/* 1-Click USB -> Wi-Fi + Direct Connect */}
+            <div className={cardCls}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                  <Wifi className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>Wireless ADB Pro</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!serial || activeDevice?.isWifi || busyAction === "promote_wifi"}
+                onClick={() => void handlePromoteUsbToWifi()}
+                className="w-full h-8 px-3 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                title={
+                  !serial
+                    ? "Connect a USB device first"
+                    : activeDevice?.isWifi
+                    ? "Selected device is already connected over Wi-Fi"
+                    : "Enable TCP/IP :5555, read Wi-Fi IP, and connect wirelessly in one click"
+                }
+              >
+                {busyAction === "promote_wifi" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Wifi className="w-3.5 h-3.5" />
+                )}
+                <span>1-Click USB → Wi-Fi (:5555)</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={!serial || busyAction === "get_ip"}
+                  onClick={() => void handleGetIp()}
+                  className={smallBtn}
+                >
+                  <span>Get Wi-Fi IP</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!serial || busyAction === "tcpip"}
+                  onClick={() => void handleEnableTcpip()}
+                  className={smallBtn}
+                >
+                  <span>Enable TCP/IP :5555</span>
+                </button>
+              </div>
+
+              <div className="space-y-1.5 pt-1 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                <input
+                  type="text"
+                  value={wirelessAddr}
+                  onChange={(e) => setWirelessAddr(e.target.value)}
+                  placeholder="192.168.1.50:5555"
+                  className={`${inputCls} font-mono`}
+                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!wirelessAddr.trim() || busyAction === "connect"}
+                    onClick={() => void handleConnectWireless()}
+                    className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white cursor-pointer"
+                  >
+                    Connect
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!wirelessAddr.trim() || busyAction === "disconnect"}
+                    onClick={() => void handleDisconnectWireless()}
+                    className={smallBtn}
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Android 11+ Wireless Pair */}
+            <div className={cardCls}>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                <Link2 className="w-3.5 h-3.5 text-indigo-500" />
+                <span>Android 11+ Wireless Pair</span>
+              </div>
+              <div className="grid grid-cols-[1fr_92px] gap-1.5">
+                <input
+                  type="text"
+                  value={pairAddr}
+                  onChange={(e) => setPairAddr(e.target.value)}
+                  placeholder="IP:pairing-port"
+                  className={`${inputCls} font-mono`}
+                />
+                <input
+                  type="text"
+                  value={pairCode}
+                  onChange={(e) => setPairCode(e.target.value)}
+                  placeholder="6-digit code"
+                  className={`${inputCls} font-mono`}
+                />
+              </div>
+              <button
+                type="button"
+                disabled={!pairAddr.trim() || !pairCode.trim() || busyAction === "pair"}
+                onClick={() => void handlePairWireless()}
+                className="w-full h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {busyAction === "pair" && <Loader2 className="w-3 h-3 animate-spin" />}
+                <span>Pair Device</span>
+              </button>
+            </div>
+
+            {/* Nearby mDNS Scan */}
+            <div className={cardCls}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                  <Radio className="w-3.5 h-3.5 text-sky-500" />
+                  <span>Nearby mDNS Devices</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={scanningMdns}
+                  onClick={() => void handleScanMdns()}
+                  className={`${smallBtn} h-6 px-2`}
+                >
+                  <RefreshCw className={`w-3 h-3 ${scanningMdns ? "animate-spin" : ""}`} />
+                  <span>Scan</span>
+                </button>
+              </div>
+
+              {mdnsServices.length === 0 ? (
+                <div className="text-[11px] text-zinc-400">
+                  Click Scan to discover Wireless Debugging devices on your LAN.
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-200/60 dark:divide-zinc-800/60">
+                  {mdnsServices.map((svc) => (
+                    <div
+                      key={`${svc.name}-${svc.addr}`}
+                      className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-zinc-800 dark:text-zinc-100 truncate">
+                          {svc.name}
+                        </div>
+                        <div className="font-mono text-[10px] text-zinc-400 truncate">
+                          {svc.addr} · {svc.serviceType}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => {
+                          if (svc.serviceType.includes("pairing")) {
+                            setPairAddr(svc.addr);
+                            addToast("info", `Filled pairing address ${svc.addr}`);
+                          } else {
+                            setWirelessAddr(svc.addr);
+                            void handleConnectWireless(svc.addr);
+                          }
+                        }}
+                        className="h-6 px-2 rounded text-[10.5px] font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 cursor-pointer shrink-0"
+                      >
+                        {svc.serviceType.includes("pairing") ? "Pair" : "Connect"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Saved Endpoints */}
+            <div className={cardCls}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                  Saved Endpoints ({savedEndpoints.length})
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingEndpoints}
+                  onClick={() => void fetchSavedEndpoints()}
+                  className="h-6 px-1.5 rounded text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Refresh saved endpoints"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingEndpoints ? "animate-spin" : ""}`} />
+                </button>
+              </div>
+
+              {savedEndpoints.length === 0 ? (
+                <div className="text-[11px] text-zinc-400">
+                  Connected wireless devices are remembered here for 1-click reconnect.
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-200/60 dark:divide-zinc-800/60">
+                  {savedEndpoints.map((ep) => (
+                    <div
+                      key={ep.addr}
+                      className="py-2 flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-zinc-800 dark:text-zinc-100 truncate">
+                          {ep.label || ep.addr}
+                        </div>
+                        <div className="font-mono text-[10px] text-zinc-400 truncate">
+                          {ep.addr}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={ep.autoReconnect}
+                          onClick={() => void handleToggleAutoReconnect(ep)}
+                          className={`relative w-7 h-4 rounded-full transition-colors cursor-pointer ${
+                            ep.autoReconnect
+                              ? "bg-emerald-500"
+                              : "bg-zinc-300 dark:bg-zinc-700"
+                          }`}
+                          title="Toggle Auto-Reconnect"
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white shadow transition-transform ${
+                              ep.autoReconnect ? "translate-x-3" : "translate-x-0"
+                            }`}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === `reconn_${ep.addr}`}
+                          onClick={() => void handleReconnectEndpoint(ep.addr)}
+                          className="h-6 px-2 rounded text-[10.5px] font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 cursor-pointer disabled:opacity-40"
+                        >
+                          {busyAction === `reconn_${ep.addr}` ? "…" : "Reconnect"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveEndpoint(ep.addr)}
+                          className="p-1 rounded text-zinc-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                          title="Remove saved endpoint"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* TAB 5: DISPLAY & DIAGNOSTICS */}
         {activeTab === "display" && (
           !serial ? (
             <DockEmptyState
               icon={<Monitor className="w-5 h-5" />}
               title="No Device Connected"
-              description="Connect an Android device to toggle layout bounds, stay awake, Wi-Fi radio, or override wm size/density."
+              description="Connect an Android device to toggle layout bounds, stay awake, Wi-Fi radio, override wm size/density, or capture diagnostics."
             />
           ) : (
-            <div className={cardCls}>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                <Monitor className="w-3.5 h-3.5 text-indigo-500" />
-                <span>Display & Debug Toggles</span>
-              </div>
-              <div className="space-y-2 text-[11px]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-600 dark:text-zinc-300">Layout Bounds</span>
-                  <div className="flex gap-1">
-                    <button type="button" disabled={!serial} onClick={() => void runControl("layout_bounds_on", "", "Layout bounds ON")} className={`${smallBtn} h-6 px-2.5`}>On</button>
-                    <button type="button" disabled={!serial} onClick={() => void runControl("layout_bounds_off", "", "Layout bounds OFF")} className={`${smallBtn} h-6 px-2.5`}>Off</button>
+            <>
+              <div className={cardCls}>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                  <Monitor className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Display &amp; Debug Toggles</span>
+                </div>
+                <div className="space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-600 dark:text-zinc-300">Layout Bounds</span>
+                    <div className="flex gap-1">
+                      <button type="button" disabled={!serial} onClick={() => void runControl("layout_bounds_on", "", "Layout bounds ON")} className={`${smallBtn} h-6 px-2.5`}>On</button>
+                      <button type="button" disabled={!serial} onClick={() => void runControl("layout_bounds_off", "", "Layout bounds OFF")} className={`${smallBtn} h-6 px-2.5`}>Off</button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-600 dark:text-zinc-300">Stay Awake (USB)</span>
+                    <div className="flex gap-1">
+                      <button type="button" disabled={!serial} onClick={() => void runControl("stays_awake_on", "", "Stay awake ON")} className={`${smallBtn} h-6 px-2.5`}>On</button>
+                      <button type="button" disabled={!serial} onClick={() => void runControl("stays_awake_off", "", "Stay awake OFF")} className={`${smallBtn} h-6 px-2.5`}>Off</button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-600 dark:text-zinc-300">Wi-Fi Radio</span>
+                    <div className="flex gap-1">
+                      <button type="button" disabled={!serial} onClick={() => void runControl("wifi_on", "", "Wi-Fi enabled")} className={`${smallBtn} h-6 px-2`}><Wifi className="w-3 h-3" />On</button>
+                      <button type="button" disabled={!serial} onClick={() => void runControl("wifi_off", "", "Wi-Fi disabled")} className={`${smallBtn} h-6 px-2`}><WifiOff className="w-3 h-3" />Off</button>
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-600 dark:text-zinc-300">Stay Awake (USB)</span>
-                  <div className="flex gap-1">
-                    <button type="button" disabled={!serial} onClick={() => void runControl("stays_awake_on", "", "Stay awake ON")} className={`${smallBtn} h-6 px-2.5`}>On</button>
-                    <button type="button" disabled={!serial} onClick={() => void runControl("stays_awake_off", "", "Stay awake OFF")} className={`${smallBtn} h-6 px-2.5`}>Off</button>
+
+                <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={wmSize}
+                      onChange={(e) => setWmSize(e.target.value)}
+                      placeholder="wm size (e.g. 1080x2400)"
+                      className={`${inputCls} flex-1 font-mono`}
+                    />
+                    <button type="button" disabled={!serial || !wmSize.trim()} onClick={() => void runControl("wm_size", wmSize.trim(), `Set wm size ${wmSize}`)} className={`${smallBtn} px-2.5`}>Set</button>
+                    <button type="button" disabled={!serial} onClick={() => { setWmSize(""); void runControl("wm_size", "reset", "Reset wm size"); }} className={`${smallBtn} px-2.5`}>Reset</button>
                   </div>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-600 dark:text-zinc-300">Wi-Fi Radio</span>
-                  <div className="flex gap-1">
-                    <button type="button" disabled={!serial} onClick={() => void runControl("wifi_on", "", "Wi-Fi enabled")} className={`${smallBtn} h-6 px-2`}><Wifi className="w-3 h-3" />On</button>
-                    <button type="button" disabled={!serial} onClick={() => void runControl("wifi_off", "", "Wi-Fi disabled")} className={`${smallBtn} h-6 px-2`}><WifiOff className="w-3 h-3" />Off</button>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={wmDensity}
+                      onChange={(e) => setWmDensity(e.target.value)}
+                      placeholder="wm density (e.g. 420)"
+                      className={`${inputCls} flex-1 font-mono`}
+                    />
+                    <button type="button" disabled={!serial || !wmDensity.trim()} onClick={() => void runControl("wm_density", wmDensity.trim(), `Set wm density ${wmDensity}`)} className={`${smallBtn} px-2.5`}>Set</button>
+                    <button type="button" disabled={!serial} onClick={() => { setWmDensity(""); void runControl("wm_density", "reset", "Reset wm density"); }} className={`${smallBtn} px-2.5`}>Reset</button>
                   </div>
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={wmSize}
-                    onChange={(e) => setWmSize(e.target.value)}
-                    placeholder="wm size (e.g. 1080x2400)"
-                    className={`${inputCls} flex-1 font-mono`}
-                  />
-                  <button type="button" disabled={!serial || !wmSize.trim()} onClick={() => void runControl("wm_size", wmSize.trim(), `Set wm size ${wmSize}`)} className={`${smallBtn} px-2.5`}>Set</button>
-                  <button type="button" disabled={!serial} onClick={() => { setWmSize(""); void runControl("wm_size", "reset", "Reset wm size"); }} className={`${smallBtn} px-2.5`}>Reset</button>
+              {/* Compact Diagnostics Card: Bugreport (.zip) + Latest ANR */}
+              <div className={cardCls}>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                  <Bug className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Diagnostics</span>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={wmDensity}
-                    onChange={(e) => setWmDensity(e.target.value)}
-                    placeholder="wm density (e.g. 420)"
-                    className={`${inputCls} flex-1 font-mono`}
-                  />
-                  <button type="button" disabled={!serial || !wmDensity.trim()} onClick={() => void runControl("wm_density", wmDensity.trim(), `Set wm density ${wmDensity}`)} className={`${smallBtn} px-2.5`}>Set</button>
-                  <button type="button" disabled={!serial} onClick={() => { setWmDensity(""); void runControl("wm_density", "reset", "Reset wm density"); }} className={`${smallBtn} px-2.5`}>Reset</button>
-                </div>
-              </div>
-            </div>
-          )
-        )}
-
-        {/* TAB 3: WIRELESS ADB (Always usable even with 0 USB devices) */}
-        {activeTab === "wireless" && (
-          <div className={cardCls}>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-              <Wifi className="w-3.5 h-3.5 text-emerald-500" />
-              <span>Wireless ADB</span>
-            </div>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
-              Connect directly by IP:port even with no USB cable attached, or prepare a USB-connected device for TCP/IP.
-            </p>
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                disabled={!serial || busyAction === "get_ip"}
-                onClick={() => void handleGetIp()}
-                className={smallBtn}
-                title={serial ? "Read wlan0 IPv4 address from device" : "Requires a connected device"}
-              >
-                <span>Get Wi-Fi IP</span>
-              </button>
-              <button
-                type="button"
-                disabled={!serial || busyAction === "tcpip"}
-                onClick={() => void handleEnableTcpip()}
-                className={smallBtn}
-                title={serial ? "Switch adbd to listen on TCP port 5555" : "Requires a connected device"}
-              >
-                <span>Enable TCP/IP :5555</span>
-              </button>
-            </div>
-            <div className="space-y-1.5 pt-1">
-              <input
-                type="text"
-                value={wirelessAddr}
-                onChange={(e) => setWirelessAddr(e.target.value)}
-                placeholder="192.168.1.50:5555"
-                className={`${inputCls} font-mono`}
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={!wirelessAddr.trim() || busyAction === "connect"}
-                  onClick={() => void handleConnectWireless()}
-                  className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white cursor-pointer"
-                >
-                  Connect
-                </button>
-                <button
-                  type="button"
-                  disabled={!wirelessAddr.trim() || busyAction === "disconnect"}
-                  onClick={() => void handleDisconnectWireless()}
-                  className={smallBtn}
-                >
-                  Disconnect
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 4: POWER / REBOOT */}
-        {activeTab === "power" && (
-          !serial ? (
-            <DockEmptyState
-              icon={<Power className="w-5 h-5" />}
-              title="No Device Connected"
-              description="Connect an Android device to reboot into normal, recovery, bootloader, or fastboot mode."
-            />
-          ) : (
-            <div className={cardCls}>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                <Power className="w-3.5 h-3.5 text-rose-500" />
-                <span>Power / Reboot</span>
-              </div>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                All reboot actions prompt for confirmation before interrupting active transfers.
-              </p>
-              <div className="grid grid-cols-2 gap-1.5">
-                {(["normal", "recovery", "bootloader", "fastboot"] as const).map((mode) => (
+                <div className="grid grid-cols-2 gap-1.5">
                   <button
-                    key={mode}
                     type="button"
-                    disabled={!serial}
-                    onClick={() => confirmReboot(mode)}
-                    className="h-8 px-2 rounded-md text-[11px] font-medium capitalize bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/20 disabled:opacity-40 cursor-pointer transition-colors"
+                    disabled={!serial || busyAction === "bugreport"}
+                    onClick={() => void handleCaptureBugreport()}
+                    className={smallBtn}
                   >
-                    Reboot {mode}
+                    {busyAction === "bugreport" ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Bug className="w-3 h-3 text-amber-500" />
+                    )}
+                    <span>Capture Bugreport (.zip)</span>
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    disabled={!serial || busyAction === "anr"}
+                    onClick={() => void handlePullLatestAnr()}
+                    className={smallBtn}
+                  >
+                    {busyAction === "anr" ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <FileWarning className="w-3 h-3 text-rose-500" />
+                    )}
+                    <span>Pull Latest ANR</span>
+                  </button>
+                </div>
+
+                {anrText !== null && (
+                  <div className="rounded-md bg-zinc-50 dark:bg-[#0e0e11] border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                    <div className="px-2 py-1 border-b border-zinc-200/70 dark:border-zinc-800/70 flex items-center justify-between text-[10px] text-zinc-500">
+                      <span>Latest ANR Trace</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(anrText);
+                            addToast("success", "Copied ANR trace");
+                          }}
+                          className="hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveAnr()}
+                          className="hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Save</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAnrText(null)}
+                          className="hover:text-rose-500 cursor-pointer"
+                          title="Close ANR preview"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="p-2 text-[10px] font-mono text-zinc-700 dark:text-zinc-200 whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
+                      {anrText}
+                    </pre>
+                  </div>
+                )}
               </div>
-            </div>
+            </>
           )
         )}
       </div>

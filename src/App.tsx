@@ -105,6 +105,7 @@ export const App: React.FC = () => {
         void api
           .captureAndSaveSnapshot(targetSerial, "", "ddms")
           .then((meta) => {
+            state.bumpSnapshotTick();
             state.addToast(
               "success",
               `Snapshot saved (${meta.timestampSlug} • ${meta.nodeCount} nodes)`
@@ -132,6 +133,22 @@ export const App: React.FC = () => {
       }
 
       if (inInput) return;
+
+      const anyModalOpen = Boolean(
+        state.deviceChooserOpen ||
+          state.permissionLintOpen ||
+          state.commandPaletteOpen ||
+          state.aboutModalOpen ||
+          state.bookmarkModal ||
+          state.conflictModal ||
+          state.batchRenameModal ||
+          state.copyToFolderModal ||
+          state.chmodModal.open ||
+          state.promptModal ||
+          state.confirmModal
+      );
+      const inMirrorStage = Boolean(target?.closest('[data-mirror-stage="true"]'));
+      if (anyModalOpen || inMirrorStage) return;
 
       // Navigation
       if (e.altKey && e.key === "ArrowLeft") {

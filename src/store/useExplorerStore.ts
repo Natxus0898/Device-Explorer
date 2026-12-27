@@ -20,6 +20,7 @@ import type {
   TabState,
   TaskProgressEvent,
   UploadPlanItem,
+  WirelessStatusEvent,
 } from "../types";
 
 export interface ToastItem {
@@ -126,6 +127,8 @@ interface DirCacheEntry {
 interface ExplorerStore {
   initialized: boolean;
   devices: DeviceInfo[];
+  wirelessStatuses: Record<string, WirelessStatusEvent>;
+  snapshotTick: number;
   panels: PanelState[];
   activePanelId: string | null;
   dirCache: Record<string, DirCacheEntry>;
@@ -272,6 +275,8 @@ interface ExplorerStore {
 
   // Dock & Preview
   setRightDock: (dock: RightDockMode) => void;
+  openRightDock: (dock: Exclude<RightDockMode, null>) => void;
+  bumpSnapshotTick: () => void;
   openPreview: (target: PreviewTarget) => void;
   navigateToSearchHit: (serial: string, fullPath: string, isDir: boolean) => void;
 
@@ -319,6 +324,16 @@ export function uid(prefix = "id"): string {
 
 function cacheKey(serial: string, useRoot: boolean, path: string): string {
   return `${serial}|${useRoot ? "1" : "0"}|${path}`;
+}
+
+function validateFileName(name: string): string | null {
+  if (name === "." || name === "..") {
+    return 'Name cannot be "." or ".."';
+  }
+  if (name.includes("/") || name.includes("\\")) {
+    return 'Name cannot contain "/" or "\\"';
+  }
+  return null;
 }
 
 function createTab(initialPath: string): TabState {
@@ -411,6 +426,8 @@ let listenersRegistered = false;
 export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   initialized: false,
   devices: [],
+  wirelessStatuses: {},
+  snapshotTick: 0,
   panels: [],
   activePanelId: null,
   dirCache: {},
@@ -507,12 +524,54 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
 
       api
         .onDevicesChanged((devices) => {
+          const prevDevices = get().devices;
           const prevPanels = get().panels;
-          set({ devices });
+          const prevOnline = new Set(
+            prevDevices.filter((d) => d.state === "device").map((d) => d.serial)
+          );
+          const transitionedOnline = devices
+            .filter((d) => d.state === "device" && !prevOnline.has(d.serial))
+            .map((d) => d.serial);
+
+          if (transitionedOnline.length > 0) {
+            const onlineSet = new Set(transitionedOnline);
+            set((s) => {
+              const nextCache: Record<string, DirCacheEntry> = {};
+              for (const [k, v] of Object.entries(s.dirCache)) {
+                const serialPart = k.split("|")[0];
+                if (!onlineSet.has(serialPart)) {
+                  nextCache[k] = v;
+                }
+              }
+              return { devices, dirCache: nextCache };
+            });
+            for (const p of get().panels) {
+              if (!onlineSet.has(p.serial)) continue;
+              for (const t of p.tabs) {
+                if (t.error != null) {
+                  void get().navigateTab(p.id, t.id, t.path, {
+                    pushHistory: false,
+                    bypassCache: true,
+                  });
+                }
+              }
+            }
+          } else {
+            set({ devices });
+          }
+
           const online = devices.filter((d) => d.state === "device");
           if (prevPanels.length === 0 && online.length > 0) {
             get().addPanel(online[0].serial);
           }
+        })
+        .catch(() => {});
+
+      api
+        .onWirelessStatus((ev) => {
+          set((s) => ({
+            wirelessStatuses: { ...s.wirelessStatuses, [ev.addr]: ev },
+          }));
         })
         .catch(() => {});
 
@@ -1069,6 +1128,11 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           }
           get().addToast("success", `Pasted ${cb.items.length} item(s)`);
         } else {
+          if (cb.sourceDir === destDir) {
+            set({ clipboard: null });
+            get().addToast("info", "Items are already in this folder");
+            return;
+          }
           await api.moveOnDevice(
             ctx.panel.serial,
             sourcePaths,
@@ -1146,6 +1210,11 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       onConfirm: async (newName) => {
         const trimmed = newName.trim();
         if (!trimmed || trimmed === entry.name) return;
+        const nameErr = validateFileName(trimmed);
+        if (nameErr) {
+          get().addToast("error", `Invalid name: ${nameErr}`);
+          return;
+        }
         const newPath = joinPosix(parentPosix(entry.path), trimmed);
         try {
           await api.renameItem(
@@ -1175,6 +1244,11 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       onConfirm: async (name) => {
         const trimmed = name.trim();
         if (!trimmed) return;
+        const nameErr = validateFileName(trimmed);
+        if (nameErr) {
+          get().addToast("error", `Invalid file name: ${nameErr}`);
+          return;
+        }
         try {
           await api.createFile(
             ctx.panel.serial,
@@ -1202,6 +1276,11 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       onConfirm: async (name) => {
         const trimmed = name.trim();
         if (!trimmed) return;
+        const nameErr = validateFileName(trimmed);
+        if (nameErr) {
+          get().addToast("error", `Invalid folder name: ${nameErr}`);
+          return;
+        }
         try {
           await api.createFolder(
             ctx.panel.serial,
@@ -1480,6 +1559,15 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       };
     });
   },
+
+  openRightDock: (dock) => {
+    savePersistedWorkspace({
+      rightDock: dock === "preview" ? null : dock,
+    });
+    set({ rightDock: dock });
+  },
+
+  bumpSnapshotTick: () => set((s) => ({ snapshotTick: s.snapshotTick + 1 })),
 
   openPreview: (target) => {
     set({

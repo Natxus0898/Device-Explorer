@@ -20,6 +20,7 @@ export const TopBar: React.FC = () => {
   const activePanelId = useExplorerStore((s) => s.activePanelId);
   const tasks = useExplorerStore((s) => s.tasks);
   const settings = useExplorerStore((s) => s.settings);
+  const wirelessStatuses = useExplorerStore((s) => s.wirelessStatuses);
 
   const setDeviceChooserOpen = useExplorerStore((s) => s.setDeviceChooserOpen);
   const setCommandPaletteOpen = useExplorerStore((s) => s.setCommandPaletteOpen);
@@ -44,6 +45,9 @@ export const TopBar: React.FC = () => {
   }, [apkMenuOpen]);
 
   const onlineDevices = devices.filter((d) => d.state === "device");
+  const reconnecting = Object.values(wirelessStatuses).find(
+    (st) => st.state === "reconnecting"
+  );
   const activePanel = panels.find((p) => p.id === activePanelId) ?? panels[0];
   const activeDevice = activePanel
     ? devices.find((d) => d.serial === activePanel.serial)
@@ -94,14 +98,18 @@ export const TopBar: React.FC = () => {
             onClick={() => setDeviceChooserOpen(true)}
             className="flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer min-w-0"
             title={
-              activeDevice
+              reconnecting
+                ? `Reconnecting ${reconnecting.addr} (attempt ${reconnecting.attempt})...`
+                : activeDevice
                 ? `${activeDeviceLabel} (${activeDevice.serial}) — ${onlineDevices.length} online`
                 : "View connected ADB devices"
             }
           >
             <span
               className={`w-2 h-2 rounded-full shrink-0 ${
-                onlineDevices.length > 0
+                reconnecting
+                  ? "bg-amber-500 animate-pulse shadow-[0_0_6px_rgba(245,158,11,0.65)]"
+                  : onlineDevices.length > 0
                   ? "bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.6)]"
                   : "bg-zinc-400 dark:bg-zinc-600"
               }`}

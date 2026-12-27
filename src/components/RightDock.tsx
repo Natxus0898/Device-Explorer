@@ -51,6 +51,7 @@ import {
 } from "./DevToolsDockViews";
 import { LayoutInspectorView } from "./LayoutInspectorView";
 import { MirrorView } from "./MirrorView";
+import { ProfilerView } from "./ProfilerView";
 import {
   DockEmptyState,
   PopoverButton,
@@ -328,6 +329,10 @@ const SearchDockView: React.FC = () => {
 
     return () => {
       if (unlisten) unlisten();
+      if (searchIdRef.current) {
+        void api.stopDeviceSearch(searchIdRef.current).catch(() => {});
+        searchIdRef.current = null;
+      }
     };
   }, [addToast]);
 
@@ -596,47 +601,45 @@ const dashboardCache = new Map<string, DashboardInfo>();
 const DashboardDockView: React.FC = () => {
   const serial = useDockSerial();
 
+  const [subTab, setSubTab] = useState<"overview" | "profiler">("overview");
   const [info, setInfo] = useState<DashboardInfo | null>(() =>
     serial ? dashboardCache.get(serial) ?? null : null
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSerialRef = useRef<string>(serial);
 
-  const fetchDashboard = async (showSpinner = true) => {
-    if (!serial) return;
+  const fetchDashboard = async (showSpinner = true, targetSerial = serial) => {
+    if (!targetSerial) return;
+    requestSerialRef.current = targetSerial;
     if (showSpinner) setLoading(true);
     setError(null);
     try {
-      const res = await api.getDashboardInfo(serial);
-      dashboardCache.set(serial, res);
+      const res = await api.getDashboardInfo(targetSerial);
+      dashboardCache.set(targetSerial, res);
+      if (requestSerialRef.current !== targetSerial) return;
       setInfo(res);
     } catch (err) {
+      if (requestSerialRef.current !== targetSerial) return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (requestSerialRef.current === targetSerial) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    requestSerialRef.current = serial;
     const cached = serial ? dashboardCache.get(serial) ?? null : null;
     if (cached) {
       setInfo(cached);
-      void fetchDashboard(false);
+      void fetchDashboard(false, serial);
     } else {
       setInfo(null);
-      void fetchDashboard(true);
+      void fetchDashboard(true, serial);
     }
   }, [serial]);
-
-  if (!serial) {
-    return (
-      <DockEmptyState
-        icon={<Activity className="w-5 h-5" />}
-        title="No Device Connected"
-        description="Connect an Android device to inspect live system, battery, memory, and storage metrics."
-      />
-    );
-  }
 
   const ramPct =
     info && info.ramTotalBytes > 0
@@ -644,7 +647,43 @@ const DashboardDockView: React.FC = () => {
       : 0;
 
   return (
-    <div className="h-full flex flex-col">
+    <div className="h-full flex flex-col min-h-0">
+      {/* 2-Tab Segmented Header: Overview | Profiler */}
+      <div className="p-2.5 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#111114] shrink-0">
+        <div className="grid grid-cols-2 gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-md">
+          {(
+            [
+              { id: "overview", label: "Overview" },
+              { id: "profiler", label: "Profiler" },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`h-6 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                subTab === t.id
+                  ? "bg-white dark:bg-[#18181b] text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {subTab === "profiler" ? (
+        <div className="flex-1 min-h-0 flex flex-col">
+          <ProfilerView />
+        </div>
+      ) : !serial ? (
+        <DockEmptyState
+          icon={<Activity className="w-5 h-5" />}
+          title="No Device Connected"
+          description="Connect an Android device to inspect live system, battery, memory, and storage metrics."
+        />
+      ) : (
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
@@ -829,6 +868,7 @@ const DashboardDockView: React.FC = () => {
           </>
         )}
       </div>
+      )}
     </div>
   );
 };
@@ -866,7 +906,7 @@ const PreviewDockView: React.FC = () => {
         if (!cancelled) {
           setData(res);
           setDraft(res.content);
-          if (previewTarget.editMode && res.kind === "text") {
+          if (previewTarget.editMode && res.kind === "text" && !res.truncated) {
             setEditing(true);
           }
         }
@@ -979,12 +1019,18 @@ const PreviewDockView: React.FC = () => {
               {!loading && data?.kind === "text" && (
                 <button
                   type="button"
+                  disabled={data.truncated}
                   onClick={() => {
+                    if (data.truncated) return;
                     setDraft(data.content);
                     setEditing(true);
                   }}
                   className={subtleBtn}
-                  title="Edit file inline and save back to device"
+                  title={
+                    data.truncated
+                      ? "Files over 512 KB cannot be edited inline — use Open on PC"
+                      : "Edit file inline and save back to device"
+                  }
                 >
                   <Pencil className="w-3 h-3 text-indigo-500" />
                   <span className="hidden @[380px]/dock:inline">Edit</span>
