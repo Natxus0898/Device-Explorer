@@ -184,6 +184,13 @@ pub fn run() {
             commands::ddms_capture_view,
             commands::ddms_view_action,
             commands::export_text_file,
+            commands::capture_and_save_snapshot,
+            commands::save_layout_snapshot,
+            commands::list_snapshots,
+            commands::load_snapshot,
+            commands::delete_snapshot,
+            commands::export_snapshot_bundle,
+            commands::get_device_capabilities,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

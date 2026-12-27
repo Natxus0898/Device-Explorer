@@ -4,6 +4,7 @@ import {
   Activity,
   AppWindow,
   Box,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -13,29 +14,36 @@ import {
   Download,
   Eye,
   FileJson,
+  GitCompareArrows,
   GitFork,
   Image,
+  Info,
   Layers,
-  LayoutGrid,
   LayoutPanelLeft,
   Loader2,
   Maximize2,
   MousePointerClick,
   PanelLeft,
   RefreshCw,
-  RotateCcw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
-  Terminal,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useExplorerStore } from "../store/useExplorerStore";
-import type { ActiveAppWindow, LayoutCaptureResponse, LayoutNode } from "../types";
+import type {
+  ActiveAppWindow,
+  DeviceCapabilities,
+  LayoutCaptureResponse,
+  LayoutNode,
+  SnapshotMeta,
+} from "../types";
 import { DdmsTreeCanvas } from "./DdmsTreeCanvas";
+import { SnapshotDiffView } from "./SnapshotDiffView";
 
 export interface LayoutInspectorViewProps {
   serial?: string;
@@ -231,12 +239,22 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
 
   // Source & Workspace View Mode
   const [captureSource, setCaptureSource] = useState<"ddms" | "uiautomator">("ddms");
-  const [workspaceMode, setWorkspaceMode] = useState<"ddms_graph" | "screen_outline">("ddms_graph");
+  const [workspaceMode, setWorkspaceMode] = useState<
+    "ddms_graph" | "screen_outline" | "snapshots"
+  >("ddms_graph");
   const [activeWindows, setActiveWindows] = useState<ActiveAppWindow[]>([]);
   const [windowsLoading, setWindowsLoading] = useState(false);
   const [selectedWindowKey, setSelectedWindowKey] = useState<string>("top");
   const [showScreenPreview, setShowScreenPreview] = useState(true);
   const [previewMode, setPreviewMode] = useState<"screen" | "wireframe">("screen");
+
+  // Snapshots & Device Capabilities
+  const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([]);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [savePopoverOpen, setSavePopoverOpen] = useState(false);
+  const [snapshotLabel, setSnapshotLabel] = useState("");
+  const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
+  const [capPopoverOpen, setCapPopoverOpen] = useState(false);
 
   // Attributes panel tabs & PropertyViewer state
   const [attrTab, setAttrTab] = useState<"summary" | "properties">("summary");
@@ -348,6 +366,130 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
       void refreshActiveWindows();
     }
   }, [serial, captureSource, refreshActiveWindows]);
+
+  const refreshSnapshots = useCallback(async () => {
+    try {
+      const list = await api.listSnapshots();
+      setSnapshots(list);
+    } catch (err) {
+      addToast("error", `Failed to list snapshots: ${String(err)}`);
+    }
+  }, [addToast]);
+
+  useEffect(() => {
+    void refreshSnapshots();
+  }, [refreshSnapshots]);
+
+  useEffect(() => {
+    if (!serial) {
+      setCapabilities(null);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getDeviceCapabilities(serial)
+      .then((caps) => {
+        if (!cancelled) setCapabilities(caps);
+      })
+      .catch(() => {
+        if (!cancelled) setCapabilities(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [serial]);
+
+  const handleSaveSnapshot = useCallback(
+    async (labelOverride?: string) => {
+      if (!serial) {
+        addToast("error", "No connected device available");
+        return;
+      }
+      setSavingSnapshot(true);
+      try {
+        const trimmed = (labelOverride ?? snapshotLabel).trim();
+        const meta = capture
+          ? await api.saveLayoutSnapshot(serial, trimmed, capture)
+          : await api.captureAndSaveSnapshot(serial, trimmed, captureSource);
+        setSavePopoverOpen(false);
+        setSnapshotLabel("");
+        await refreshSnapshots();
+        const ts = meta.timestampIso
+          ? meta.timestampIso.replace("T", " ").slice(0, 19) + " UTC"
+          : meta.timestampSlug;
+        addToast(
+          "success",
+          `Snapshot saved (${ts}) — open Snapshots & Diff to compare`
+        );
+      } catch (err) {
+        addToast("error", `Save snapshot failed: ${String(err)}`);
+      } finally {
+        setSavingSnapshot(false);
+      }
+    },
+    [serial, snapshotLabel, capture, captureSource, refreshSnapshots, addToast]
+  );
+
+  const handleOpenSnapshot = useCallback(
+    async (meta: SnapshotMeta) => {
+      try {
+        const detail = await api.loadSnapshot(meta.id);
+        setCapture(detail.capture);
+        setSelectedId(detail.capture.root.id);
+        lastSvgHoverIdRef.current = null;
+        setHoveredId(null);
+        setTooltipNode(null);
+        const initialExpanded = new Set<string>();
+        const walk = (n: LayoutNode) => {
+          if (n.depth <= 5 && n.children.length > 0) {
+            initialExpanded.add(n.id);
+          }
+          for (const c of n.children) walk(c);
+        };
+        walk(detail.capture.root);
+        setExpandedIds(initialExpanded);
+        setWorkspaceMode("ddms_graph");
+        addToast(
+          "info",
+          `Opened snapshot: ${meta.label || meta.activePackage || meta.id}`
+        );
+      } catch (err) {
+        addToast("error", `Failed to open snapshot: ${String(err)}`);
+      }
+    },
+    [addToast]
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteSnapshot(id);
+        await refreshSnapshots();
+        addToast("success", "Snapshot deleted");
+      } catch (err) {
+        addToast("error", `Delete snapshot failed: ${String(err)}`);
+      }
+    },
+    [refreshSnapshots, addToast]
+  );
+
+  const handleExportSnapshot = useCallback(
+    async (meta: SnapshotMeta) => {
+      try {
+        const defaultName = `${meta.timestampSlug || meta.id}.zip`;
+        const targetPath = await save({
+          defaultPath: defaultName,
+          filters: [{ name: "Snapshot Bundle (ZIP)", extensions: ["zip"] }],
+        });
+        if (!targetPath) return;
+        await api.exportSnapshotBundle(meta.id, targetPath);
+        addToast("success", "Exported snapshot .ZIP bundle");
+      } catch (err) {
+        addToast("error", `Export snapshot failed: ${String(err)}`);
+      }
+    },
+    [addToast]
+  );
 
   const handleCapture = useCallback(async () => {
     if (!serial) {
@@ -1266,6 +1408,88 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
             </div>
           )}
 
+          {/* Device Capability Pill */}
+          {capabilities && (() => {
+            const mode =
+              capabilities.isRooted || capabilities.adbdRoot
+                ? "rooted"
+                : capabilities.isDebuggableBuild
+                ? "debug"
+                : "production";
+            const pillCls =
+              mode === "rooted"
+                ? "bg-amber-500/12 border-amber-500/35 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                : mode === "debug"
+                ? "bg-indigo-500/12 border-indigo-500/35 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
+                : "bg-sky-500/12 border-sky-500/35 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20";
+            const pillLabel =
+              mode === "rooted"
+                ? "Rooted"
+                : mode === "debug"
+                ? "Debug Build"
+                : "Production (Unrooted)";
+            return (
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCapPopoverOpen((v) => !v)}
+                  className={`h-7 px-2 rounded-md border text-[10.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${pillCls}`}
+                  title={`Build type: ${capabilities.buildType} — click for capability matrix`}
+                >
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  <span>{pillLabel}</span>
+                </button>
+                {capPopoverOpen && (
+                  <div className="absolute left-0 top-full mt-1.5 z-40 w-[330px] rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-3 space-y-2.5 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        Device Build Capabilities ({capabilities.buildType || "user"})
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCapPopoverOpen(false)}
+                        className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="space-y-2 text-[10.5px] leading-relaxed">
+                      <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.06] p-2">
+                        <div className="font-semibold text-sky-700 dark:text-sky-300">
+                          Unrooted Production (user)
+                        </div>
+                        <div className="text-zinc-600 dark:text-zinc-400">
+                          Full dumpsys &amp; UIAutomator hierarchy, screenshots,
+                          bounds picking, touch injection, Snapshot archive &amp;
+                          Regression Diff.
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/[0.06] p-2">
+                        <div className="font-semibold text-indigo-700 dark:text-indigo-300">
+                          Debuggable Builds (userdebug / eng / JDWP)
+                        </div>
+                        <div className="text-zinc-600 dark:text-zinc-400">
+                          Everything above plus live JDWP ViewServer: [M][L][D]
+                          profiling, isolated view bitmap capture, invalidate &amp;
+                          requestLayout.
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-2">
+                        <div className="font-semibold text-amber-700 dark:text-amber-300">
+                          Rooted (su / adbd root)
+                        </div>
+                        <div className="text-zinc-600 dark:text-zinc-400">
+                          Full system-process inspection, protected data access,
+                          and unrestricted shell/filesystem control.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {capture && (
             <span
               className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0"
@@ -1306,6 +1530,24 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
               <LayoutPanelLeft className="w-3 h-3" />
               <span>Screen + Outline</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode("snapshots")}
+              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                workspaceMode === "snapshots"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+              title="Saved Snapshots Library & Layout Regression Diff"
+            >
+              <GitCompareArrows className="w-3 h-3" />
+              <span>Snapshots &amp; Diff</span>
+              {snapshots.length > 0 && (
+                <span className="px-1 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 text-[9.5px] font-mono font-semibold">
+                  {snapshots.length}
+                </span>
+              )}
+            </button>
           </div>
 
           {workspaceMode === "ddms_graph" ? (
@@ -1340,7 +1582,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                 )}
               </div>
             </>
-          ) : (
+          ) : workspaceMode === "screen_outline" ? (
             <>
               <button
                 type="button"
@@ -1407,11 +1649,82 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
                 </button>
               </div>
             </>
-          )}
+          ) : null}
         </div>
 
-        {/* Right: Export XML / JSON */}
+        {/* Right: Save Snapshot + Export XML / JSON */}
         <div className="flex items-center gap-1">
+          <div className="relative">
+            <button
+              type="button"
+              disabled={!serial || savingSnapshot}
+              onClick={() => setSavePopoverOpen((v) => !v)}
+              className="h-7 px-2.5 rounded-md text-[11px] font-medium bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
+              title="Save current hierarchy + screenshot as a versioned snapshot"
+            >
+              {savingSnapshot ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Camera className="w-3 h-3" />
+              )}
+              <span>Save Snapshot</span>
+            </button>
+            {savePopoverOpen && (
+              <div className="absolute right-0 top-full mt-1.5 z-40 w-[260px] rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-2.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold">
+                    Save Device Snapshot
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSavePopoverOpen(false)}
+                    className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={snapshotLabel}
+                  onChange={(e) => setSnapshotLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveSnapshot();
+                    } else if (e.key === "Escape") {
+                      setSavePopoverOpen(false);
+                    }
+                  }}
+                  placeholder="Optional label (e.g. Before PR #42)"
+                  autoFocus
+                  className="w-full h-7 px-2 rounded-md text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+                <div className="flex items-center justify-between gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSavePopoverOpen(false);
+                      setWorkspaceMode("snapshots");
+                    }}
+                    className="h-7 px-2 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    Open Library
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSnapshot}
+                    onClick={() => void handleSaveSnapshot()}
+                    className="h-7 px-3 rounded-md text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  >
+                    {savingSnapshot && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    <span>{capture ? "Save Current" : "Capture & Save"}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             disabled={!capture}
@@ -1435,8 +1748,32 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
         </div>
       </div>
 
-      {/* Workspace: DDMS Tree Graph OR 3-Pane Screen + Outline */}
-      {workspaceMode === "ddms_graph" ? (
+      {/* Inline Unrooted Production Mode Info Pill when DDMS has no JDWP windows */}
+      {workspaceMode !== "snapshots" &&
+        captureSource === "ddms" &&
+        serial &&
+        !windowsLoading &&
+        !activeWindows.some((w) => Boolean(w.jdwpViewRoot)) && (
+          <div className="shrink-0 px-3 py-1 border-b border-zinc-200 dark:border-zinc-800 bg-sky-500/[0.06] flex items-center gap-1.5 text-[10.5px] text-sky-700 dark:text-sky-300">
+            <Info className="w-3 h-3 shrink-0" />
+            <span className="truncate">
+              Unrooted production mode (dumpsys) — live [M][L][D] profiling
+              activates automatically on debuggable builds
+            </span>
+          </div>
+        )}
+
+      {/* Workspace: Snapshots & Diff OR DDMS Tree Graph OR 3-Pane Screen + Outline */}
+      {workspaceMode === "snapshots" ? (
+        <SnapshotDiffView
+          snapshots={snapshots}
+          currentCapture={capture}
+          onRefreshList={refreshSnapshots}
+          onOpenSnapshot={handleOpenSnapshot}
+          onDeleteSnapshot={handleDeleteSnapshot}
+          onExportSnapshot={handleExportSnapshot}
+        />
+      ) : workspaceMode === "ddms_graph" ? (
         <div
           className={`flex-1 min-h-0 flex overflow-hidden ${
             isWide ? "flex-row" : "flex-col"

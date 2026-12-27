@@ -430,3 +430,42 @@ pub struct LayoutCaptureResponse {
     pub raw_xml: String,
     pub elapsed_ms: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotMeta {
+    pub id: String,
+    pub timestamp_iso: String,
+    pub timestamp_slug: String,
+    pub label: String,
+    pub serial: String,
+    pub device_model: String,
+    pub android_version: String,
+    pub api_level: String,
+    pub build_display: String,
+    pub build_type: String,
+    pub active_package: String,
+    pub active_activity: String,
+    pub source: String,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub density: u32,
+    pub node_count: u32,
+    pub folder_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotDetail {
+    pub meta: SnapshotMeta,
+    pub capture: LayoutCaptureResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCapabilities {
+    pub build_type: String,
+    pub is_debuggable_build: bool,
+    pub is_rooted: bool,
+    pub adbd_root: bool,
+}

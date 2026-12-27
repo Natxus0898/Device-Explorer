@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
+  Camera,
   Columns2,
   ExternalLink,
   Eye,
@@ -23,6 +24,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { api } from "../lib/api";
 import { useExplorerStore } from "../store/useExplorerStore";
 
 interface PaletteAction {
@@ -52,6 +54,7 @@ export const CommandPalette: React.FC = () => {
   const updateSettings = useExplorerStore((s) => s.updateSettings);
   const refreshDevices = useExplorerStore((s) => s.refreshDevices);
   const refreshTab = useExplorerStore((s) => s.refreshTab);
+  const addToast = useExplorerStore((s) => s.addToast);
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -61,6 +64,32 @@ export const CommandPalette: React.FC = () => {
 
   const actions = useMemo<PaletteAction[]>(
     () => [
+      {
+        id: "capture-snapshot",
+        label: "Capture & Save Device Snapshot (Hierarchy + Screenshot)",
+        group: "Developer Tools",
+        shortcut: "Ctrl+Shift+S",
+        icon: Camera,
+        run: () => {
+          const serial = activePanel?.serial;
+          if (!serial) {
+            addToast("error", "No connected device available for snapshot");
+            return;
+          }
+          addToast("info", "Capturing device snapshot…");
+          void api
+            .captureAndSaveSnapshot(serial, "", "ddms")
+            .then((meta) => {
+              addToast(
+                "success",
+                `Snapshot saved (${meta.activePackage || meta.deviceModel} · ${meta.nodeCount} nodes)`
+              );
+            })
+            .catch((err) => {
+              addToast("error", `Snapshot capture failed: ${String(err)}`);
+            });
+        },
+      },
       {
         id: "mirror",
         label: "Open Live Device Mirror (Low-Lag H.264)",
@@ -214,6 +243,7 @@ export const CommandPalette: React.FC = () => {
     [
       activePanel,
       addTab,
+      addToast,
       installApkFlow,
       promptNewFolder,
       refreshDevices,

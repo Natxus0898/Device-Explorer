@@ -4,6 +4,7 @@ import { AlertCircle, CheckCircle2, Info, Upload, X } from "lucide-react";
 import { ActivityRail } from "./components/ActivityRail";
 import { AboutModal, CommandPalette } from "./components/CommandPalette";
 import { DevicePanelGroup } from "./components/DevicePanelGroup";
+import { api } from "./lib/api";
 import { Modals } from "./components/Modals";
 import { RightDock } from "./components/RightDock";
 import { TaskOverlay } from "./components/TaskOverlay";
@@ -89,6 +90,29 @@ export const App: React.FC = () => {
       if (ctrl && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         state.setRightDock("search");
+        return;
+      }
+      if (ctrl && e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        const targetSerial =
+          activePanel?.serial ||
+          state.devices.find((d) => d.state === "device")?.serial;
+        if (!targetSerial) {
+          state.addToast("error", "Connect an ADB device to capture a snapshot");
+          return;
+        }
+        state.addToast("info", "Capturing timestamped device snapshot...");
+        void api
+          .captureAndSaveSnapshot(targetSerial, "", "ddms")
+          .then((meta) => {
+            state.addToast(
+              "success",
+              `Snapshot saved (${meta.timestampSlug} • ${meta.nodeCount} nodes)`
+            );
+          })
+          .catch((err) => {
+            state.addToast("error", `Snapshot failed: ${String(err)}`);
+          });
         return;
       }
       if (ctrl && e.key.toLowerCase() === "l") {

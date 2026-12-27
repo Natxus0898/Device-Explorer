@@ -8,13 +8,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::adb::{apk, ddms, devices, devtools, layout, mirror, shell, sync};
+use crate::adb::{apk, ddms, devices, devtools, layout, mirror, shell, snapshot, sync};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ActiveAppWindow, AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo,
-    DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse,
+    DeviceCapabilities, DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse,
     LayoutCaptureResponse, LayoutNode, LintHit, ListDirResponse, PackageDetails, PackageInfo,
-    ScreenshotResponse, ShellCommandResult, UploadPlanItem,
+    ScreenshotResponse, ShellCommandResult, SnapshotDetail, SnapshotMeta, UploadPlanItem,
 };
 use crate::storage;
 use crate::tasks::{ProgressReporter, TaskManager};
@@ -1379,4 +1379,64 @@ pub async fn export_text_file(content: String, local_path: String) -> Result<(),
     tokio::fs::write(&local_path, content.as_bytes())
         .await
         .map_err(|e| e.to_string())
+}
+
+// --- Timestamped Device Snapshots & Capabilities Commands ---
+
+#[tauri::command]
+pub async fn capture_and_save_snapshot(
+    serial: String,
+    label: String,
+    prefer_source: String,
+) -> Result<SnapshotMeta, String> {
+    snapshot::capture_and_save_snapshot(&serial, &label, &prefer_source)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_layout_snapshot(
+    serial: String,
+    label: String,
+    capture: LayoutCaptureResponse,
+) -> Result<SnapshotMeta, String> {
+    snapshot::save_layout_snapshot(&serial, &label, &capture)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_snapshots() -> Result<Vec<SnapshotMeta>, String> {
+    snapshot::list_snapshots().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn load_snapshot(snapshot_id: String) -> Result<SnapshotDetail, String> {
+    snapshot::load_snapshot(&snapshot_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_snapshot(snapshot_id: String) -> Result<(), String> {
+    snapshot::delete_snapshot(&snapshot_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn export_snapshot_bundle(
+    snapshot_id: String,
+    dest_zip_path: String,
+) -> Result<String, String> {
+    snapshot::export_snapshot_bundle(&snapshot_id, &dest_zip_path)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_device_capabilities(serial: String) -> Result<DeviceCapabilities, String> {
+    snapshot::get_device_capabilities(&serial)
+        .await
+        .map_err(Into::into)
 }

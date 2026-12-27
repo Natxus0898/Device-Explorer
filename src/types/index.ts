@@ -317,3 +317,36 @@ export interface LayoutCaptureResponse {
   rawXml: string;
   elapsedMs: number;
 }
+
+export interface SnapshotMeta {
+  id: string;
+  timestampIso: string;
+  timestampSlug: string;
+  label: string;
+  serial: string;
+  deviceModel: string;
+  androidVersion: string;
+  apiLevel: string;
+  buildDisplay: string;
+  buildType: string;
+  activePackage: string;
+  activeActivity: string;
+  source: string;
+  screenWidth: number;
+  screenHeight: number;
+  density: number;
+  nodeCount: number;
+  folderPath: string;
+}
+
+export interface SnapshotDetail {
+  meta: SnapshotMeta;
+  capture: LayoutCaptureResponse;
+}
+
+export interface DeviceCapabilities {
+  buildType: string;
+  isDebuggableBuild: boolean;
+  isRooted: boolean;
+  adbdRoot: boolean;
+}

@@ -6,4 +6,5 @@ pub mod layout;
 pub mod mirror;
 pub mod protocol;
 pub mod shell;
+pub mod snapshot;
 pub mod sync;

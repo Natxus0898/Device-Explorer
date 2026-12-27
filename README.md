@@ -96,6 +96,11 @@ Most third-party ADB explorers on Windows shell out to a brand-new `adb.exe` sub
 - **Interactive Visual Tree Graph**: Left-to-right pan/zoom node-link canvas with cubic Bézier connectors, floating minimap, sibling-relative **Measure / Layout / Draw** traffic-light performance dots, and live actions (**Profile Nodes**, **Display View** with Padding/Margin/Baseline overlays, **Invalidate**, **Request Layout**, **Dump Display List**).
 - **Categorized Properties & Wireframe Preview**: Collapsible `PropertyViewer` categories (`layout`, `measurement`, `drawing`, `padding`, `text`, `focus`, `scrolling`), interactive Screen & Wireframe (`LayoutViewer`) overlay, and XML/JSON export.
 
+### 📸 Timestamped Device Snapshots & Layout Regression Diffing
+- **One-Click Synchronized Capture (`Ctrl+Shift+S`)**: Captures a matching-timestamp snapshot bundle containing a lossless **PNG screenshot**, raw **hierarchy XML**, parsed **structured JSON**, and full **build metadata** (device model, Android OS/API level, build display & type, active package/activity, screen resolution, and density).
+- **Portable `.zip` Bundle Export**: Export any saved snapshot as a self-contained `.zip` archive — ready to attach to bug reports, PRs, or QA regression tickets.
+- **Visual & Structural Regression Diffing**: Compare any two snapshots across builds using interactive **Split-Slider** and **Onion-Skin** visual overlays alongside **structural hierarchy diffing** to immediately spot added/removed views, shifted bounds, and property regressions.
+
 ### 📦 Package Manager
 - **Full App Inventory**: Browse User and System packages with instant search, version info, APK path, and permissions.
 - **One-Click Actions**: Install `.apk` files, extract/pull APKs to PC, launch main activity, force-stop, clear data, disable/enable, or uninstall.
@@ -118,6 +123,28 @@ Most third-party ADB explorers on Windows shell out to a brand-new `adb.exe` sub
 ### ⌘ Command Palette (`Ctrl+K`) & Session Persistence
 - **Keyboard-First Workflow**: Press `Ctrl+K` anywhere to jump to panels, trigger device actions, switch dock views, connect wireless devices, or run power commands in milliseconds.
 - **Zero-Flash Startup & Full State Remembrance**: Automatically remembers your window position, size, maximized state, open tabs per device, sidebar, active dock, and theme across restarts.
+
+---
+
+## 🔒 Compatibility: Production vs. Debug Builds vs. Rooted
+
+Device Explorer works out of the box on **stock, unrooted production (`user`) devices** over standard USB or Wireless ADB. Features that depend on Android's JDWP debug bridge or root privileges automatically detect device capabilities and degrade gracefully.
+
+| Feature | Unrooted Production (`user`) | Debuggable App (`debuggable=true`) | Rooted (`su` / `adb root`) |
+| :--- | :---: | :---: | :---: |
+| **File Explorer** (`/sdcard`, `/storage`, transfers) | ✅ Full | ✅ Full | ✅ Full |
+| **Live Mirror** (H.264 stream, touch & key input) | ✅ Full | ✅ Full | ✅ Full |
+| **Logcat** (live streaming, level/tag/PID filter) | ✅ Full | ✅ Full | ✅ Full |
+| **Shell** (interactive ADB terminal) | ✅ Full (`shell` UID) | ✅ Full (`shell` + `run-as`) | ✅ Full (`root` UID 0) |
+| **Package Manager** (list, install, pull APK, clear, stop) | ✅ Full | ✅ Full | ✅ Full (incl. protected APKs) |
+| **Dashboard** (Battery, RAM, Storage, display telemetry) | ✅ Full | ✅ Full | ✅ Full |
+| **UIAutomator Layout Inspector** (hierarchy & wireframe) | ✅ Full | ✅ Full | ✅ Full |
+| **`dumpsys` App View Tree** | ⚠️ Partial (window/OEM-dependent) | ✅ Full | ✅ Full (all apps & system UI) |
+| **Device Snapshots & Diff** (PNG/XML/JSON, `.zip`, Split/Onion-Skin) | ✅ Full (UIAutomator / `dumpsys`) | ✅ Full (enriched via JDWP) | ✅ Full (all apps & system UI) |
+| **DDMS JDWP `[M][L][D]` Profiling & PropertyViewer** | ❌ Unavailable *(auto-falls back)* | ✅ Full *(target debuggable app)* | ✅ Full *(all processes on `userdebug`/`eng` or `ro.debuggable=1`)* |
+| **Root `/data/data` Browsing & Full Permission Lint** | ⚠️ Lint only (`/data/data` blocked) | ⚠️ Lint + own app via `run-as` | ✅ Full (`/data/data`, `chmod`, full audit) |
+
+> **Note:** On unrooted production builds, inspecting a release app automatically falls back from JDWP ViewDebug (`VULW`/`VURT`/`VUOP`) to `dumpsys` and `uiautomator`, so you still get visual trees, bounds, wireframes, and timestamped regression snapshots without needing root.
 
 ---
 
@@ -208,6 +235,7 @@ cargo test --test live_device_e2e -- --nocapture
 | `Ctrl + L` | Focus directory path bar |
 | `Ctrl + F` | Filter current folder instantaneously |
 | `Ctrl + Shift + F` | Open recursive device search |
+| `Ctrl + Shift + S` | Capture timestamped device snapshot (PNG + XML + JSON + metadata) |
 | `F5` | Force refresh active tab |
 | `Alt + Left` / `Alt + Right` | Navigate Back / Forward |
 | `Alt + Up` or `Backspace` | Go to parent directory |

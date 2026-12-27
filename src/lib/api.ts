@@ -17,8 +17,11 @@ import type {
   PackageDetails,
   PackageInfo,
   ScreenshotResponse,
+  DeviceCapabilities,
   SearchHitEvent,
   ShellCommandResult,
+  SnapshotDetail,
+  SnapshotMeta,
   TaskProgressEvent,
   UploadPlanItem,
 } from "../types";
@@ -414,6 +417,43 @@ export const api = {
 
   exportTextFile: (content: string, localPath: string) =>
     invoke<void>("export_text_file", { content, localPath }),
+
+  // Device Snapshots & Capabilities
+  captureAndSaveSnapshot: (
+    serial: string,
+    label: string,
+    preferSource: string
+  ) =>
+    invoke<SnapshotMeta>("capture_and_save_snapshot", {
+      serial,
+      label,
+      preferSource,
+    }),
+
+  saveLayoutSnapshot: (
+    serial: string,
+    label: string,
+    capture: LayoutCaptureResponse
+  ) =>
+    invoke<SnapshotMeta>("save_layout_snapshot", {
+      serial,
+      label,
+      capture,
+    }),
+
+  listSnapshots: () => invoke<SnapshotMeta[]>("list_snapshots"),
+
+  loadSnapshot: (snapshotId: string) =>
+    invoke<SnapshotDetail>("load_snapshot", { snapshotId }),
+
+  deleteSnapshot: (snapshotId: string) =>
+    invoke<void>("delete_snapshot", { snapshotId }),
+
+  exportSnapshotBundle: (snapshotId: string, destZipPath: string) =>
+    invoke<string>("export_snapshot_bundle", { snapshotId, destZipPath }),
+
+  getDeviceCapabilities: (serial: string) =>
+    invoke<DeviceCapabilities>("get_device_capabilities", { serial }),
 
   onLogcatBatch: (cb: (ev: LogcatBatchEvent) => void): Promise<UnlistenFn> =>
     listen<LogcatBatchEvent>("logcat-batch", (e) => cb(e.payload)),
