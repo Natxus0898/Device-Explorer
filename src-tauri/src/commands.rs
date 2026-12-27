@@ -1,0 +1,1249 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+use base64::Engine as _;
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+use crate::adb::{apk, devices, devtools, layout, mirror, shell, sync};
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo, DeviceInfo,
+    DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse, LayoutCaptureResponse, LintHit,
+    ListDirResponse, PackageDetails, PackageInfo, ScreenshotResponse, ShellCommandResult,
+    UploadPlanItem,
+};
+use crate::storage;
+use crate::tasks::{ProgressReporter, TaskManager};
+
+async fn list_directory_fast(
+    serial: &str,
+    path: &str,
+    use_root: bool,
+) -> AppResult<Vec<FileEntry>> {
+    if use_root || path == "/" {
+        return shell::list_directory_shell(serial, path, use_root).await;
+    }
+
+    match sync::list_directory_sync(serial, path).await {
+        Ok(entries) => {
+            let has_symlinks = entries.iter().any(|e| e.is_symlink);
+            if entries.is_empty() || has_symlinks {
+                match shell::list_directory_shell(serial, path, false).await {
+                    Ok(shell_entries) => Ok(shell_entries),
+                    Err(_) => Ok(entries),
+                }
+            } else {
+                Ok(entries)
+            }
+        }
+        Err(_) => shell::list_directory_shell(serial, path, false).await,
+    }
+}
+
+#[tauri::command]
+pub async fn list_devices() -> Result<Vec<DeviceInfo>, String> {
+    devices::list_devices().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn enable_root(serial: String) -> Result<bool, String> {
+    shell::enable_root(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_directory(
+    serial: String,
+    path: String,
+    use_root: bool,
+) -> Result<ListDirResponse, String> {
+    let started = Instant::now();
+    let entries = list_directory_fast(&serial, &path, use_root)
+        .await
+        .map_err(String::from)?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(ListDirResponse {
+        path,
+        entries,
+        elapsed_ms,
+        used_root: use_root,
+    })
+}
+
+#[tauri::command]
+pub async fn path_exists(serial: String, path: String, use_root: bool) -> Result<bool, String> {
+    if !use_root {
+        if let Ok(stat) = sync::stat_sync(&serial, &path).await {
+            return Ok(stat.is_some());
+        }
+    }
+    shell::path_exists(&serial, &path, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn create_file(serial: String, path: String, use_root: bool) -> Result<(), String> {
+    shell::create_file(&serial, &path, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn create_folder(serial: String, path: String, use_root: bool) -> Result<(), String> {
+    shell::create_folder(&serial, &path, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_items(
+    serial: String,
+    paths: Vec<String>,
+    use_root: bool,
+) -> Result<(), String> {
+    shell::delete_items(&serial, &paths, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn rename_item(
+    serial: String,
+    old_path: String,
+    new_path: String,
+    use_root: bool,
+) -> Result<(), String> {
+    shell::rename_item(&serial, &old_path, &new_path, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn batch_rename(
+    serial: String,
+    renames: Vec<(String, String)>,
+    use_root: bool,
+) -> Result<(), String> {
+    shell::batch_rename(&serial, &renames, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn copy_on_device(
+    serial: String,
+    sources: Vec<String>,
+    dest_dir: String,
+    use_root: bool,
+) -> Result<(), String> {
+    shell::copy_on_device(&serial, &sources, &dest_dir, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn move_on_device(
+    serial: String,
+    sources: Vec<String>,
+    dest_dir: String,
+    use_root: bool,
+) -> Result<(), String> {
+    shell::move_on_device(&serial, &sources, &dest_dir, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn inspect_upload_conflicts(
+    serial: String,
+    local_paths: Vec<String>,
+    remote_dest_dir: String,
+    use_root: bool,
+) -> Result<Vec<ConflictItem>, String> {
+    let remote_entries = list_directory_fast(&serial, &remote_dest_dir, use_root)
+        .await
+        .unwrap_or_default();
+    let remote_map: HashMap<String, FileEntry> = remote_entries
+        .into_iter()
+        .map(|e| (e.name.clone(), e))
+        .collect();
+
+    let mut conflicts = Vec::new();
+    for local_str in local_paths {
+        let local = Path::new(&local_str);
+        let Some(name_os) = local.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().into_owned();
+        if let Some(remote_entry) = remote_map.get(&name) {
+            let meta = std::fs::metadata(local).ok();
+            let local_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let local_modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            conflicts.push(ConflictItem {
+                local_path: local_str,
+                remote_path: sync::join_remote_path(&remote_dest_dir, &name),
+                name,
+                is_dir,
+                local_size,
+                local_modified,
+                remote_size: remote_entry.size,
+                remote_modified: remote_entry.modified,
+            });
+        }
+    }
+
+    Ok(conflicts)
+}
+
+#[tauri::command]
+pub async fn upload_items(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    local_paths: Vec<String>,
+    remote_dest_dir: String,
+    plan: Vec<UploadPlanItem>,
+    use_root: bool,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let tasks_clone = tasks.inner().clone();
+    let tid = task_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        run_upload_task(
+            app,
+            tasks_clone,
+            tid,
+            serial,
+            local_paths,
+            remote_dest_dir,
+            plan,
+            use_root,
+        )
+        .await;
+    });
+
+    Ok(task_id)
+}
+
+async fn run_upload_task(
+    app: AppHandle,
+    tasks: TaskManager,
+    task_id: String,
+    serial: String,
+    local_paths: Vec<String>,
+    remote_dest_dir: String,
+    plan: Vec<UploadPlanItem>,
+    use_root: bool,
+) {
+    let cancel_token = tasks.register_task(&task_id).await;
+    let label = format!("Uploading {} item(s)", local_paths.len());
+    let mut reporter = ProgressReporter::new(app, task_id.clone(), label, 0, 0);
+    reporter.current_item = "Scanning local files...".to_string();
+    reporter.emit_running(true);
+
+    let res = upload_items_inner(
+        &serial,
+        &local_paths,
+        &remote_dest_dir,
+        &plan,
+        use_root,
+        &cancel_token,
+        &mut reporter,
+    )
+    .await;
+
+    match res {
+        Ok(()) => reporter.emit_completed(),
+        Err(AppError::Cancelled) => reporter.emit_cancelled(),
+        Err(e) => reporter.emit_error(e.to_string()),
+    }
+
+    tasks.finish_task(&task_id).await;
+}
+
+fn split_name_ext(name: &str) -> (&str, &str) {
+    if let Some(idx) = name.rfind('.') {
+        if idx > 0 {
+            return (&name[..idx], &name[idx..]);
+        }
+    }
+    (name, "")
+}
+
+async fn make_unique_remote_rename_target(
+    serial: &str,
+    remote_path: &str,
+    use_root: bool,
+) -> String {
+    let (parent, name) = remote_path
+        .rsplit_once('/')
+        .map(|(p, n)| (if p.is_empty() { "/" } else { p }, n))
+        .unwrap_or(("/", remote_path));
+    let (stem, ext) = split_name_ext(name);
+
+    let existing: HashSet<String> = list_directory_fast(serial, parent, use_root)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+
+    for n in 1..10_000 {
+        let candidate = format!("{} ({}){}", stem, n, ext);
+        if !existing.contains(&candidate) {
+            return sync::join_remote_path(parent, &candidate);
+        }
+    }
+    sync::join_remote_path(
+        parent,
+        &format!("{} ({}){}", stem, Uuid::new_v4().simple(), ext),
+    )
+}
+
+async fn upload_items_inner(
+    serial: &str,
+    local_paths: &[String],
+    remote_dest_dir: &str,
+    plan: &[UploadPlanItem],
+    use_root: bool,
+    cancel_token: &CancellationToken,
+    reporter: &mut ProgressReporter,
+) -> AppResult<()> {
+    let mut action_by_local: HashMap<String, ConflictAction> = HashMap::new();
+    let mut action_by_remote: HashMap<String, ConflictAction> = HashMap::new();
+    for item in plan {
+        action_by_local.insert(item.local_path.clone(), item.action);
+        action_by_remote.insert(item.remote_path.clone(), item.action);
+    }
+
+    let mut remote_dirs: Vec<String> = Vec::new();
+    let mut dir_set: HashSet<String> = HashSet::new();
+    let mut files_to_push: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut renames_before_push: Vec<(String, String)> = Vec::new();
+
+    for local_str in local_paths {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let local_root = Path::new(local_str);
+        if !local_root.exists() {
+            continue;
+        }
+        let root_name = local_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".into());
+        let target_root = sync::join_remote_path(remote_dest_dir, &root_name);
+
+        let action = action_by_local
+            .get(local_str)
+            .or_else(|| action_by_remote.get(&target_root))
+            .copied()
+            .unwrap_or(ConflictAction::Overwrite);
+
+        if action == ConflictAction::Skip {
+            continue;
+        }
+
+        if action == ConflictAction::Rename {
+            let renamed = make_unique_remote_rename_target(serial, &target_root, use_root).await;
+            renames_before_push.push((target_root.clone(), renamed));
+        }
+
+        if local_root.is_dir() {
+            if dir_set.insert(target_root.clone()) {
+                remote_dirs.push(target_root.clone());
+            }
+            for entry in WalkDir::new(local_root).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p == local_root {
+                    continue;
+                }
+                let rel = p.strip_prefix(local_root).unwrap_or(p);
+                let rel_posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let remote_p = sync::join_remote_path(&target_root, &rel_posix);
+
+                if entry.file_type().is_dir() {
+                    if dir_set.insert(remote_p.clone()) {
+                        remote_dirs.push(remote_p);
+                    }
+                } else if entry.file_type().is_file() {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    files_to_push.push((p.to_path_buf(), remote_p, size));
+                }
+            }
+        } else if local_root.is_file() {
+            let size = std::fs::metadata(local_root).map(|m| m.len()).unwrap_or(0);
+            files_to_push.push((local_root.to_path_buf(), target_root, size));
+        }
+    }
+
+    for (old_p, new_p) in &renames_before_push {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        shell::rename_item(serial, old_p, new_p, use_root).await?;
+    }
+
+    if !remote_dirs.is_empty() {
+        reporter.current_item = format!("Creating {} folder(s)...", remote_dirs.len());
+        reporter.emit_running(true);
+        shell::create_folders_batched(serial, &remote_dirs, use_root).await?;
+    }
+
+    let total_bytes: u64 = files_to_push.iter().map(|(_, _, s)| *s).sum();
+    reporter.bytes_total = total_bytes;
+    reporter.items_total = files_to_push.len() as u64;
+    reporter.emit_running(true);
+
+    for (local_file, remote_file, _size) in &files_to_push {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        reporter.current_item = local_file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| remote_file.clone());
+        reporter.emit_running(true);
+
+        sync::push_file_sync(serial, local_file, remote_file, 0o644, cancel_token, |delta| {
+            reporter.bytes_done += delta;
+            reporter.emit_running(false);
+        })
+        .await?;
+
+        reporter.items_done += 1;
+        reporter.emit_running(true);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_items(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    remote_paths: Vec<String>,
+    local_dest_dir: String,
+    use_root: bool,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let tasks_clone = tasks.inner().clone();
+    let tid = task_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        run_download_task(
+            app,
+            tasks_clone,
+            tid,
+            serial,
+            remote_paths,
+            local_dest_dir,
+            use_root,
+        )
+        .await;
+    });
+
+    Ok(task_id)
+}
+
+async fn collect_remote_tree(
+    serial: &str,
+    remote_root: &str,
+    use_root: bool,
+    cancel_token: &CancellationToken,
+) -> AppResult<(Vec<String>, Vec<(String, String, u64)>)> {
+    let root_name = remote_root
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("item")
+        .to_string();
+
+    let is_dir = if !use_root {
+        match sync::stat_sync(serial, remote_root).await {
+            Ok(Some((mode, _, _))) => (mode & sync::S_IFMT) == sync::S_IFDIR,
+            _ => false,
+        }
+    } else {
+        let out = shell::run_shell(
+            serial,
+            &format!("if [ -d {} ]; then echo 1; else echo 0; fi", shell::shell_escape(remote_root)),
+            true,
+        )
+        .await
+        .unwrap_or_default();
+        out.trim() == "1"
+    };
+
+    if !is_dir {
+        let size = sync::stat_sync(serial, remote_root)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, s, _)| s)
+            .unwrap_or(0);
+        return Ok((Vec::new(), vec![(remote_root.to_string(), root_name, size)]));
+    }
+
+    let mut dirs = vec![root_name.clone()];
+    let mut files = Vec::new();
+    let mut stack = vec![(remote_root.to_string(), root_name)];
+
+    while let Some((cur_remote, cur_rel)) = stack.pop() {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let entries = list_directory_fast(serial, &cur_remote, use_root).await?;
+        for entry in entries {
+            let child_rel = format!("{}/{}", cur_rel, entry.name);
+            if entry.is_dir && !entry.is_symlink {
+                dirs.push(child_rel.clone());
+                stack.push((entry.path, child_rel));
+            } else if !entry.is_dir {
+                files.push((entry.path, child_rel, entry.size));
+            }
+        }
+    }
+
+    Ok((dirs, files))
+}
+
+async fn run_download_task(
+    app: AppHandle,
+    tasks: TaskManager,
+    task_id: String,
+    serial: String,
+    remote_paths: Vec<String>,
+    local_dest_dir: String,
+    use_root: bool,
+) {
+    let cancel_token = tasks.register_task(&task_id).await;
+    let label = format!("Downloading {} item(s)", remote_paths.len());
+    let mut reporter = ProgressReporter::new(app, task_id.clone(), label, 0, 0);
+    reporter.current_item = "Scanning remote files...".to_string();
+    reporter.emit_running(true);
+
+    let res = download_items_inner(
+        &serial,
+        &remote_paths,
+        Path::new(&local_dest_dir),
+        use_root,
+        &cancel_token,
+        &mut reporter,
+    )
+    .await;
+
+    match res {
+        Ok(()) => reporter.emit_completed(),
+        Err(AppError::Cancelled) => reporter.emit_cancelled(),
+        Err(e) => reporter.emit_error(e.to_string()),
+    }
+
+    tasks.finish_task(&task_id).await;
+}
+
+async fn download_items_inner(
+    serial: &str,
+    remote_paths: &[String],
+    local_dest_dir: &Path,
+    use_root: bool,
+    cancel_token: &CancellationToken,
+    reporter: &mut ProgressReporter,
+) -> AppResult<()> {
+    let mut all_dirs = Vec::new();
+    let mut all_files = Vec::new();
+
+    for rp in remote_paths {
+        let (dirs, files) = collect_remote_tree(serial, rp, use_root, cancel_token).await?;
+        all_dirs.extend(dirs);
+        all_files.extend(files);
+    }
+
+    for rel_dir in &all_dirs {
+        tokio::fs::create_dir_all(local_dest_dir.join(rel_dir)).await?;
+    }
+
+    let total_bytes: u64 = all_files.iter().map(|(_, _, s)| *s).sum();
+    reporter.bytes_total = total_bytes;
+    reporter.items_total = all_files.len() as u64;
+    reporter.emit_running(true);
+
+    for (remote_file, rel_path, _) in &all_files {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let local_target = local_dest_dir.join(rel_path);
+        reporter.current_item = rel_path.clone();
+        reporter.emit_running(true);
+
+        sync::pull_file_sync(serial, remote_file, &local_target, cancel_token, |delta| {
+            reporter.bytes_done += delta;
+            reporter.emit_running(false);
+        })
+        .await?;
+
+        reporter.items_done += 1;
+        reporter.emit_running(true);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn stream_cross_device(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    source_serial: String,
+    dest_serial: String,
+    source_paths: Vec<String>,
+    dest_dir: String,
+    source_root: bool,
+    dest_root: bool,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let tasks_clone = tasks.inner().clone();
+    let tid = task_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        run_cross_device_task(
+            app,
+            tasks_clone,
+            tid,
+            source_serial,
+            dest_serial,
+            source_paths,
+            dest_dir,
+            source_root,
+            dest_root,
+        )
+        .await;
+    });
+
+    Ok(task_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cross_device_task(
+    app: AppHandle,
+    tasks: TaskManager,
+    task_id: String,
+    source_serial: String,
+    dest_serial: String,
+    source_paths: Vec<String>,
+    dest_dir: String,
+    source_root: bool,
+    dest_root: bool,
+) {
+    let cancel_token = tasks.register_task(&task_id).await;
+    let label = format!("Streaming {} item(s) between devices", source_paths.len());
+    let mut reporter = ProgressReporter::new(app, task_id.clone(), label, 0, 0);
+    reporter.current_item = "Scanning source device...".to_string();
+    reporter.emit_running(true);
+
+    let res: AppResult<()> = async {
+        let mut remote_dirs = Vec::new();
+        let mut all_files = Vec::new();
+
+        for sp in &source_paths {
+            let (dirs, files) =
+                collect_remote_tree(&source_serial, sp, source_root, &cancel_token).await?;
+            for d in dirs {
+                remote_dirs.push(sync::join_remote_path(&dest_dir, &d));
+            }
+            all_files.extend(files);
+        }
+
+        if !remote_dirs.is_empty() {
+            shell::create_folders_batched(&dest_serial, &remote_dirs, dest_root).await?;
+        }
+
+        let total_bytes: u64 = all_files.iter().map(|(_, _, s)| *s).sum();
+        reporter.bytes_total = total_bytes;
+        reporter.items_total = all_files.len() as u64;
+        reporter.emit_running(true);
+
+        for (src_file, rel_path, _) in &all_files {
+            if cancel_token.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let dst_file = sync::join_remote_path(&dest_dir, rel_path);
+            reporter.current_item = rel_path.clone();
+            reporter.emit_running(true);
+
+            sync::stream_file_cross_device(
+                &source_serial,
+                &dest_serial,
+                src_file,
+                &dst_file,
+                0o644,
+                &cancel_token,
+                |delta| {
+                    reporter.bytes_done += delta;
+                    reporter.emit_running(false);
+                },
+            )
+            .await?;
+
+            reporter.items_done += 1;
+            reporter.emit_running(true);
+        }
+
+        Ok(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => reporter.emit_completed(),
+        Err(AppError::Cancelled) => reporter.emit_cancelled(),
+        Err(e) => reporter.emit_error(e.to_string()),
+    }
+
+    tasks.finish_task(&task_id).await;
+}
+
+#[tauri::command]
+pub async fn open_on_host(
+    app: AppHandle,
+    serial: String,
+    remote_path: String,
+    use_root: bool,
+) -> Result<String, String> {
+    let _ = use_root;
+    let file_name = remote_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let open_dir = std::env::temp_dir().join("device-explorer-open");
+    tokio::fs::create_dir_all(&open_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let local_path = open_dir.join(file_name);
+
+    let token = CancellationToken::new();
+    sync::pull_file_sync(&serial, &remote_path, &local_path, &token, |_| {})
+        .await
+        .map_err(String::from)?;
+
+    let local_str = local_path.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(&local_str, None::<&str>)
+        .map_err(|e| e.to_string())?;
+
+    Ok(local_str)
+}
+
+#[tauri::command]
+pub async fn preview_file(
+    serial: String,
+    remote_path: String,
+    use_root: bool,
+) -> Result<FilePreviewResponse, String> {
+    let _ = use_root;
+    let ext = remote_path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+
+    let stat_size = sync::stat_sync(&serial, &remote_path)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, s, _)| s)
+        .unwrap_or(0);
+
+    if let Some(mime) = image_mime_for_ext(&ext) {
+        let max_image_bytes = 10 * 1024 * 1024;
+        let (bytes, truncated) = sync::pull_bytes_sync(&serial, &remote_path, max_image_bytes)
+            .await
+            .map_err(String::from)?;
+        let size = stat_size.max(bytes.len() as u64);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok(FilePreviewResponse {
+            kind: FilePreviewKind::Image,
+            mime: mime.to_string(),
+            content: b64,
+            size,
+            truncated,
+        });
+    }
+
+    let max_text_bytes = 512 * 1024;
+    let (bytes, truncated) = sync::pull_bytes_sync(&serial, &remote_path, max_text_bytes)
+        .await
+        .map_err(String::from)?;
+    let size = stat_size.max(bytes.len() as u64);
+
+    let looks_binary = bytes.iter().take(8192).any(|&b| b == 0);
+    if !looks_binary {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            return Ok(FilePreviewResponse {
+                kind: FilePreviewKind::Text,
+                mime: text_mime_for_ext(&ext).to_string(),
+                content: text,
+                size,
+                truncated,
+            });
+        }
+    }
+
+    let hex_preview = format_hex_preview(&bytes[..bytes.len().min(4096)]);
+    Ok(FilePreviewResponse {
+        kind: FilePreviewKind::Binary,
+        mime: "application/octet-stream".to_string(),
+        content: hex_preview,
+        size,
+        truncated: truncated || bytes.len() > 4096,
+    })
+}
+
+fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn text_mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "ts" | "tsx" => "text/typescript",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        _ => "text/plain",
+    }
+}
+
+fn format_hex_preview(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, chunk) in bytes.chunks(16).enumerate() {
+        out.push_str(&format!("{:08x}  ", i * 16));
+        for j in 0..16 {
+            if let Some(b) = chunk.get(j) {
+                out.push_str(&format!("{:02x} ", b));
+            } else {
+                out.push_str("   ");
+            }
+            if j == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            let ch = if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn cancel_task(tasks: State<'_, TaskManager>, task_id: String) -> Result<(), String> {
+    tasks.cancel_task(&task_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn install_apk(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    local_path: String,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let tasks_clone = tasks.inner().clone();
+    let tid = task_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        apk::run_install_apk(app, tasks_clone, tid, serial, local_path).await;
+    });
+
+    Ok(task_id)
+}
+
+#[tauri::command]
+pub async fn install_xapk(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    local_path: String,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let tasks_clone = tasks.inner().clone();
+    let tid = task_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        apk::run_install_xapk(app, tasks_clone, tid, serial, local_path).await;
+    });
+
+    Ok(task_id)
+}
+
+#[tauri::command]
+pub async fn get_dashboard_info(serial: String) -> Result<DashboardInfo, String> {
+    shell::get_dashboard_info(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn start_device_search(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    root_path: String,
+    name_query: String,
+    content_query: String,
+    use_root: bool,
+) -> Result<String, String> {
+    let search_id = Uuid::new_v4().to_string();
+    let cancel_token = tasks.register_search(&search_id).await;
+    let tasks_clone = tasks.inner().clone();
+    let sid = search_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        shell::run_device_search_stream(
+            app,
+            serial,
+            sid.clone(),
+            root_path,
+            name_query,
+            content_query,
+            use_root,
+            cancel_token,
+        )
+        .await;
+        tasks_clone.finish_search(&sid).await;
+    });
+
+    Ok(search_id)
+}
+
+#[tauri::command]
+pub async fn stop_device_search(
+    tasks: State<'_, TaskManager>,
+    search_id: String,
+) -> Result<(), String> {
+    tasks.cancel_search(&search_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn run_permission_lint(
+    serial: String,
+    root_path: String,
+    use_root: bool,
+    ignore_system: bool,
+) -> Result<Vec<LintHit>, String> {
+    shell::run_permission_lint(&serial, &root_path, use_root, ignore_system)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn load_bookmarks() -> Result<BookmarkData, String> {
+    storage::load_bookmarks().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_bookmarks(data: BookmarkData) -> Result<(), String> {
+    storage::save_bookmarks(&data).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn load_settings() -> Result<AppSettings, String> {
+    storage::load_settings().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_settings(settings: AppSettings) -> Result<(), String> {
+    storage::save_settings(&settings).map_err(Into::into)
+}
+
+// --- Android Developer Toolkit Commands ---
+
+#[tauri::command]
+pub async fn write_text_file(
+    serial: String,
+    remote_path: String,
+    content: String,
+    use_root: bool,
+) -> Result<(), String> {
+    devtools::write_text_file(&serial, &remote_path, &content, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn chmod_item(
+    serial: String,
+    remote_path: String,
+    mode: String,
+    recursive: bool,
+    use_root: bool,
+) -> Result<(), String> {
+    devtools::chmod_item(&serial, &remote_path, &mode, recursive, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn run_shell_command(
+    serial: String,
+    command: String,
+    use_root: bool,
+) -> Result<ShellCommandResult, String> {
+    devtools::run_shell_command(&serial, &command, use_root)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn start_logcat(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    buffer: String,
+) -> Result<String, String> {
+    let stream_id = Uuid::new_v4().to_string();
+    let cancel_token = tasks.register_search(&stream_id).await;
+    let tasks_clone = tasks.inner().clone();
+    let sid = stream_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        devtools::run_logcat_stream(app, serial, sid.clone(), buffer, cancel_token).await;
+        tasks_clone.finish_search(&sid).await;
+    });
+
+    Ok(stream_id)
+}
+
+#[tauri::command]
+pub async fn stop_logcat(
+    tasks: State<'_, TaskManager>,
+    stream_id: String,
+) -> Result<(), String> {
+    tasks.cancel_search(&stream_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_logcat(serial: String) -> Result<(), String> {
+    devtools::clear_logcat(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_packages(
+    serial: String,
+    filter: String,
+) -> Result<Vec<PackageInfo>, String> {
+    devtools::list_packages(&serial, &filter)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn package_action(
+    serial: String,
+    package_name: String,
+    action: String,
+) -> Result<String, String> {
+    devtools::package_action(&serial, &package_name, &action)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_package_details(
+    serial: String,
+    package_name: String,
+) -> Result<PackageDetails, String> {
+    devtools::get_package_details(&serial, &package_name)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn take_screenshot(serial: String) -> Result<ScreenshotResponse, String> {
+    devtools::take_screenshot(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_screenshot(base64_png: String, local_path: String) -> Result<(), String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_png.as_bytes())
+        .map_err(|e| e.to_string())?;
+    tokio::fs::write(&local_path, &bytes)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn device_control(
+    serial: String,
+    action: String,
+    arg: String,
+) -> Result<String, String> {
+    devtools::device_control(&serial, &action, &arg)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn reboot_device(serial: String, mode: String) -> Result<(), String> {
+    devtools::reboot_device(&serial, &mode)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_device_ip(serial: String) -> Result<String, String> {
+    devtools::get_device_ip(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn wireless_adb_enable(serial: String, port: u16) -> Result<String, String> {
+    devtools::wireless_adb_enable(&serial, port)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn wireless_adb_connect(addr: String) -> Result<String, String> {
+    devtools::wireless_adb_connect(&addr)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn wireless_adb_disconnect(addr: String) -> Result<String, String> {
+    devtools::wireless_adb_disconnect(&addr)
+        .await
+        .map_err(Into::into)
+}
+
+// --- Live Device Mirroring & Layout Inspector Commands ---
+
+#[tauri::command]
+pub async fn get_display_info(serial: String) -> Result<DisplayInfo, String> {
+    mirror::get_display_info(&serial).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn start_mirror(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    mode: String,
+    max_size: u32,
+    bit_rate_mbps: u32,
+) -> Result<String, String> {
+    let stream_id = Uuid::new_v4().to_string();
+    let cancel_token = tasks.register_search(&stream_id).await;
+    let tasks_clone = tasks.inner().clone();
+    let sid = stream_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        mirror::run_mirror_stream(
+            app,
+            serial,
+            sid.clone(),
+            mode,
+            max_size,
+            bit_rate_mbps,
+            cancel_token,
+        )
+        .await;
+        tasks_clone.finish_search(&sid).await;
+    });
+
+    Ok(stream_id)
+}
+
+#[tauri::command]
+pub async fn stop_mirror(
+    tasks: State<'_, TaskManager>,
+    stream_id: String,
+) -> Result<(), String> {
+    tasks.cancel_search(&stream_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_touch_tap(serial: String, x: i32, y: i32) -> Result<(), String> {
+    mirror::send_touch_tap(&serial, x, y)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn send_touch_swipe(
+    serial: String,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+) -> Result<(), String> {
+    mirror::send_touch_swipe(&serial, x1, y1, x2, y2, duration_ms)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn send_key_event(serial: String, key_code: i32) -> Result<(), String> {
+    mirror::send_key_event(&serial, key_code)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn launch_scrcpy(serial: String) -> Result<bool, String> {
+    mirror::launch_scrcpy(&serial).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn capture_layout_hierarchy(serial: String) -> Result<LayoutCaptureResponse, String> {
+    layout::capture_layout_hierarchy(&serial)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn export_text_file(content: String, local_path: String) -> Result<(), String> {
+    tokio::fs::write(&local_path, content.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}

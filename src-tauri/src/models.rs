@@ -1,0 +1,355 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+    pub product: String,
+    pub device: String,
+    pub transport_id: String,
+    pub is_wifi: bool,
+    pub physical_serial: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub size: u64,
+    pub mode: u32,
+    pub permissions: String,
+    pub modified: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDirResponse {
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+    pub elapsed_ms: u64,
+    pub used_root: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictItem {
+    pub local_path: String,
+    pub remote_path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub local_size: u64,
+    pub local_modified: i64,
+    pub remote_size: u64,
+    pub remote_modified: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConflictAction {
+    Overwrite,
+    Rename,
+    Skip,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadPlanItem {
+    pub local_path: String,
+    pub remote_path: String,
+    pub action: ConflictAction,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    Running,
+    Completed,
+    Error,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgressEvent {
+    pub task_id: String,
+    pub label: String,
+    pub status: TaskStatus,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub items_done: u64,
+    pub items_total: u64,
+    pub current_item: String,
+    pub speed_bps: f64,
+    pub eta_seconds: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHitEvent {
+    pub search_id: String,
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LintIssueType {
+    WorldWritableFile,
+    WorldWritableDir,
+    SuidBinary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LintHit {
+    pub path: String,
+    pub issue_type: LintIssueType,
+    pub permissions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoragePartition {
+    pub mount: String,
+    pub filesystem: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub use_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardInfo {
+    pub model: String,
+    pub device: String,
+    pub serial: String,
+    pub android_version: String,
+    pub api_level: String,
+    pub abi: String,
+    pub security_patch: String,
+    pub battery_level: i32,
+    pub battery_status: String,
+    pub battery_temp_c: f64,
+    pub battery_health: String,
+    pub battery_tech: String,
+    pub ram_total_bytes: u64,
+    pub ram_used_bytes: u64,
+    pub ram_available_bytes: u64,
+    pub storage: Vec<StoragePartition>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FilePreviewKind {
+    Text,
+    Image,
+    Binary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePreviewResponse {
+    pub kind: FilePreviewKind,
+    pub mime: String,
+    pub content: String,
+    pub size: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkItem {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub note: String,
+    pub folder_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkFolder {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkScope {
+    pub folders: Vec<BookmarkFolder>,
+    pub items: Vec<BookmarkItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkData {
+    pub version: u32,
+    pub common: BookmarkScope,
+    pub devices: HashMap<String, BookmarkScope>,
+}
+
+impl Default for BookmarkData {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            common: BookmarkScope::default(),
+            devices: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub theme: String,
+    pub show_hidden: bool,
+    pub default_path: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            show_hidden: false,
+            default_path: "/storage/emulated/0".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellCommandResult {
+    pub stdout: String,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogcatBatchEvent {
+    pub stream_id: String,
+    pub lines: Vec<String>,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageInfo {
+    pub package_name: String,
+    pub apk_path: String,
+    pub is_system: bool,
+    pub is_disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageDetails {
+    pub package_name: String,
+    pub version_name: String,
+    pub version_code: String,
+    pub uid: String,
+    pub apk_path: String,
+    pub data_dir: String,
+    pub target_sdk: String,
+    pub min_sdk: String,
+    pub installer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotResponse {
+    pub base64_png: String,
+    pub size_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInfo {
+    pub width: u32,
+    pub height: u32,
+    pub density: u32,
+    pub rotation: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorFrameEvent {
+    pub stream_id: String,
+    pub codec: String,
+    pub data: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_key_frame: bool,
+    pub timestamp_ms: u64,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutNode {
+    pub id: String,
+    pub index: u32,
+    pub class_name: String,
+    pub short_class: String,
+    pub resource_id: String,
+    pub text: String,
+    pub content_desc: String,
+    pub package_name: String,
+    pub bounds: LayoutBounds,
+    pub clickable: bool,
+    pub enabled: bool,
+    pub focusable: bool,
+    pub focused: bool,
+    pub scrollable: bool,
+    pub long_clickable: bool,
+    pub checkable: bool,
+    pub checked: bool,
+    pub selected: bool,
+    pub password: bool,
+    pub depth: u32,
+    pub xpath: String,
+    pub children: Vec<LayoutNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutCaptureResponse {
+    pub screenshot_base64: String,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub density: u32,
+    pub active_activity: String,
+    pub active_package: String,
+    pub node_count: u32,
+    pub root: LayoutNode,
+    pub raw_xml: String,
+    pub elapsed_ms: u64,
+}

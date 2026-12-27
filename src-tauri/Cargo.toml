@@ -1,0 +1,33 @@
+[package]
+name = "device-explorer"
+version = "1.0.0"
+description = "Lightning-fast lightweight Android ADB Device Explorer"
+authors = ["Natxus0898"]
+license = "MIT"
+repository = "https://github.com/Natxus0898/Device-Explorer"
+edition = "2021"
+
+[lib]
+name = "device_explorer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+walkdir = "2"
+dirs = "6"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"

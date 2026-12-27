@@ -1,0 +1,333 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AppSettings,
+  BookmarkData,
+  ConflictItem,
+  DashboardInfo,
+  DeviceInfo,
+  FilePreviewResponse,
+  LintHit,
+  DisplayInfo,
+  LayoutCaptureResponse,
+  ListDirResponse,
+  LogcatBatchEvent,
+  MirrorFrameEvent,
+  PackageDetails,
+  PackageInfo,
+  ScreenshotResponse,
+  SearchHitEvent,
+  ShellCommandResult,
+  TaskProgressEvent,
+  UploadPlanItem,
+} from "../types";
+
+export const api = {
+  // Devices
+  listDevices: () => invoke<DeviceInfo[]>("list_devices"),
+  enableRoot: (serial: string) => invoke<boolean>("enable_root", { serial }),
+
+  // Directory & Metadata
+  listDirectory: (serial: string, path: string, useRoot: boolean) =>
+    invoke<ListDirResponse>("list_directory", { serial, path, useRoot }),
+
+  pathExists: (serial: string, path: string, useRoot: boolean) =>
+    invoke<boolean>("path_exists", { serial, path, useRoot }),
+
+  // File Operations
+  createFile: (serial: string, path: string, useRoot: boolean) =>
+    invoke<void>("create_file", { serial, path, useRoot }),
+
+  createFolder: (serial: string, path: string, useRoot: boolean) =>
+    invoke<void>("create_folder", { serial, path, useRoot }),
+
+  deleteItems: (serial: string, paths: string[], useRoot: boolean) =>
+    invoke<void>("delete_items", { serial, paths, useRoot }),
+
+  renameItem: (
+    serial: string,
+    oldPath: string,
+    newPath: string,
+    useRoot: boolean
+  ) => invoke<void>("rename_item", { serial, oldPath, newPath, useRoot }),
+
+  batchRename: (
+    serial: string,
+    renames: Array<[string, string]>,
+    useRoot: boolean
+  ) => invoke<void>("batch_rename", { serial, renames, useRoot }),
+
+  copyOnDevice: (
+    serial: string,
+    sources: string[],
+    destDir: string,
+    useRoot: boolean
+  ) => invoke<void>("copy_on_device", { serial, sources, destDir, useRoot }),
+
+  moveOnDevice: (
+    serial: string,
+    sources: string[],
+    destDir: string,
+    useRoot: boolean
+  ) => invoke<void>("move_on_device", { serial, sources, destDir, useRoot }),
+
+  // Transfers (all return taskId and stream progress via "task-progress" events)
+  inspectUploadConflicts: (
+    serial: string,
+    localPaths: string[],
+    remoteDestDir: string,
+    useRoot: boolean
+  ) =>
+    invoke<ConflictItem[]>("inspect_upload_conflicts", {
+      serial,
+      localPaths,
+      remoteDestDir,
+      useRoot,
+    }),
+
+  uploadItems: (
+    serial: string,
+    localPaths: string[],
+    remoteDestDir: string,
+    plan: UploadPlanItem[],
+    useRoot: boolean
+  ) =>
+    invoke<string>("upload_items", {
+      serial,
+      localPaths,
+      remoteDestDir,
+      plan,
+      useRoot,
+    }),
+
+  downloadItems: (
+    serial: string,
+    remotePaths: string[],
+    localDestDir: string,
+    useRoot: boolean
+  ) =>
+    invoke<string>("download_items", {
+      serial,
+      remotePaths,
+      localDestDir,
+      useRoot,
+    }),
+
+  streamCrossDevice: (
+    sourceSerial: string,
+    destSerial: string,
+    sourcePaths: string[],
+    destDir: string,
+    sourceRoot: boolean,
+    destRoot: boolean
+  ) =>
+    invoke<string>("stream_cross_device", {
+      sourceSerial,
+      destSerial,
+      sourcePaths,
+      destDir,
+      sourceRoot,
+      destRoot,
+    }),
+
+  openOnHost: (serial: string, remotePath: string, useRoot: boolean) =>
+    invoke<string>("open_on_host", { serial, remotePath, useRoot }),
+
+  previewFile: (serial: string, remotePath: string, useRoot: boolean) =>
+    invoke<FilePreviewResponse>("preview_file", { serial, remotePath, useRoot }),
+
+  cancelTask: (taskId: string) => invoke<void>("cancel_task", { taskId }),
+
+  // APK / XAPK
+  installApk: (serial: string, localPath: string) =>
+    invoke<string>("install_apk", { serial, localPath }),
+
+  installXapk: (serial: string, localPath: string) =>
+    invoke<string>("install_xapk", { serial, localPath }),
+
+  // Dashboard, Search, Lint
+  getDashboardInfo: (serial: string) =>
+    invoke<DashboardInfo>("get_dashboard_info", { serial }),
+
+  startDeviceSearch: (
+    serial: string,
+    rootPath: string,
+    nameQuery: string,
+    contentQuery: string,
+    useRoot: boolean
+  ) =>
+    invoke<string>("start_device_search", {
+      serial,
+      rootPath,
+      nameQuery,
+      contentQuery,
+      useRoot,
+    }),
+
+  stopDeviceSearch: (searchId: string) =>
+    invoke<void>("stop_device_search", { searchId }),
+
+  runPermissionLint: (
+    serial: string,
+    rootPath: string,
+    useRoot: boolean,
+    ignoreSystem: boolean
+  ) =>
+    invoke<LintHit[]>("run_permission_lint", {
+      serial,
+      rootPath,
+      useRoot,
+      ignoreSystem,
+    }),
+
+  // Persistence
+  loadBookmarks: () => invoke<BookmarkData>("load_bookmarks"),
+  saveBookmarks: (data: BookmarkData) =>
+    invoke<void>("save_bookmarks", { data }),
+  loadSettings: () => invoke<AppSettings>("load_settings"),
+  saveSettings: (settings: AppSettings) =>
+    invoke<void>("save_settings", { settings }),
+
+  // Event listeners
+  onDevicesChanged: (cb: (devices: DeviceInfo[]) => void): Promise<UnlistenFn> =>
+    listen<DeviceInfo[]>("devices-changed", (e) => cb(e.payload)),
+
+  onTaskProgress: (cb: (ev: TaskProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<TaskProgressEvent>("task-progress", (e) => cb(e.payload)),
+
+  // Developer Tools
+  writeTextFile: (
+    serial: string,
+    remotePath: string,
+    content: string,
+    useRoot: boolean
+  ) => invoke<void>("write_text_file", { serial, remotePath, content, useRoot }),
+
+  chmodItem: (
+    serial: string,
+    remotePath: string,
+    mode: string,
+    recursive: boolean,
+    useRoot: boolean
+  ) =>
+    invoke<void>("chmod_item", {
+      serial,
+      remotePath,
+      mode,
+      recursive,
+      useRoot,
+    }),
+
+  runShellCommand: (serial: string, command: string, useRoot: boolean) =>
+    invoke<ShellCommandResult>("run_shell_command", {
+      serial,
+      command,
+      useRoot,
+    }),
+
+  startLogcat: (serial: string, buffer: string) =>
+    invoke<string>("start_logcat", { serial, buffer }),
+
+  stopLogcat: (streamId: string) => invoke<void>("stop_logcat", { streamId }),
+
+  clearLogcat: (serial: string) => invoke<void>("clear_logcat", { serial }),
+
+  listPackages: (
+    serial: string,
+    filter: "all" | "user" | "system" | "disabled"
+  ) => invoke<PackageInfo[]>("list_packages", { serial, filter }),
+
+  packageAction: (
+    serial: string,
+    packageName: string,
+    action:
+      | "launch"
+      | "force_stop"
+      | "clear_data"
+      | "uninstall"
+      | "disable"
+      | "enable"
+  ) => invoke<string>("package_action", { serial, packageName, action }),
+
+  getPackageDetails: (serial: string, packageName: string) =>
+    invoke<PackageDetails>("get_package_details", { serial, packageName }),
+
+  takeScreenshot: (serial: string) =>
+    invoke<ScreenshotResponse>("take_screenshot", { serial }),
+
+  saveScreenshot: (base64Png: string, localPath: string) =>
+    invoke<void>("save_screenshot", { base64Png, localPath }),
+
+  deviceControl: (serial: string, action: string, arg?: string) =>
+    invoke<string>("device_control", { serial, action, arg: arg ?? "" }),
+
+  rebootDevice: (
+    serial: string,
+    mode: "normal" | "recovery" | "bootloader" | "fastboot"
+  ) => invoke<void>("reboot_device", { serial, mode }),
+
+  getDeviceIp: (serial: string) => invoke<string>("get_device_ip", { serial }),
+
+  wirelessAdbEnable: (serial: string, port: number) =>
+    invoke<string>("wireless_adb_enable", { serial, port }),
+
+  wirelessAdbConnect: (addr: string) =>
+    invoke<string>("wireless_adb_connect", { addr }),
+
+  wirelessAdbDisconnect: (addr: string) =>
+    invoke<string>("wireless_adb_disconnect", { addr }),
+
+  onSearchHit: (cb: (ev: SearchHitEvent) => void): Promise<UnlistenFn> =>
+    listen<SearchHitEvent>("search-hit", (e) => cb(e.payload)),
+
+  // Live Device Mirroring & Input
+  getDisplayInfo: (serial: string) =>
+    invoke<DisplayInfo>("get_display_info", { serial }),
+
+  startMirror: (
+    serial: string,
+    mode: "h264" | "png",
+    maxSize: number,
+    bitRateMbps: number
+  ) =>
+    invoke<string>("start_mirror", {
+      serial,
+      mode,
+      maxSize,
+      bitRateMbps,
+    }),
+
+  stopMirror: (streamId: string) => invoke<void>("stop_mirror", { streamId }),
+
+  sendTouchTap: (serial: string, x: number, y: number) =>
+    invoke<void>("send_touch_tap", { serial, x, y }),
+
+  sendTouchSwipe: (
+    serial: string,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    durationMs: number
+  ) =>
+    invoke<void>("send_touch_swipe", { serial, x1, y1, x2, y2, durationMs }),
+
+  sendKeyEvent: (serial: string, keyCode: number) =>
+    invoke<void>("send_key_event", { serial, keyCode }),
+
+  launchScrcpy: (serial: string) =>
+    invoke<boolean>("launch_scrcpy", { serial }),
+
+  // Layout Inspector
+  captureLayoutHierarchy: (serial: string) =>
+    invoke<LayoutCaptureResponse>("capture_layout_hierarchy", { serial }),
+
+  exportTextFile: (content: string, localPath: string) =>
+    invoke<void>("export_text_file", { content, localPath }),
+
+  onLogcatBatch: (cb: (ev: LogcatBatchEvent) => void): Promise<UnlistenFn> =>
+    listen<LogcatBatchEvent>("logcat-batch", (e) => cb(e.payload)),
+
+  onMirrorFrame: (cb: (ev: MirrorFrameEvent) => void): Promise<UnlistenFn> =>
+    listen<MirrorFrameEvent>("mirror-frame", (e) => cb(e.payload)),
+};

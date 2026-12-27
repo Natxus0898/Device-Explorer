@@ -1,0 +1,197 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="Device Explorer — Blazing-Fast Native ADB Explorer & Android Developer Suite" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/Natxus0898/Device-Explorer/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Natxus0898/Device-Explorer?style=for-the-badge&color=6366f1&label=Release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/Natxus0898/Device-Explorer/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/Natxus0898/Device-Explorer/ci.yml?branch=main&style=for-the-badge&label=CI" alt="Build CI" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge" alt="License: MIT" />
+  </a>
+  <img src="https://img.shields.io/badge/Rust-2021-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Tauri-v2-24c8db?style=for-the-badge&logo=tauri&logoColor=white" alt="Tauri v2" />
+  <img src="https://img.shields.io/badge/React-19-61dafb?style=for-the-badge&logo=react&logoColor=0b1120" alt="React 19" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" />
+</p>
+
+<p align="center">
+  <strong>Stop waiting for <code>adb.exe</code> to spawn on every click.</strong><br />
+  Device Explorer talks directly to the ADB daemon over raw TCP (<code>127.0.0.1:5037</code>) using the binary <code>sync:</code> protocol — delivering Android Studio-grade responsiveness in a lightweight, native Rust + Tauri v2 desktop suite.
+</p>
+
+---
+
+## ⚡ Why Device Explorer Exists
+
+Most third-party ADB explorers on Windows shell out to a brand-new `adb.exe` subprocess for every directory click, file stat, and transfer. On Windows, process creation + antivirus scanning + socket teardown adds **300–1,100 ms of dead latency** to every single interaction.
+
+**Device Explorer eliminates the subprocess tax completely.** Its Rust backend connects straight to the local ADB daemon over TCP (`127.0.0.1:5037`), speaking the native binary `sync:` protocol (`LIST`, `STAT`, `RECV`, `SEND`) and event-driven `host:track-devices-l` streams. The result: **sub-15 ms folder navigation**, zero-polling hot-plug detection, and direct device-to-device memory streaming — all inside a tiny native app.
+
+### 🏁 Performance Comparison
+
+| Metric | **Device Explorer (Direct TCP `sync:`)** | Traditional Subprocess ADB Explorers |
+| :--- | :--- | :--- |
+| **Directory Listing (`LIST`)** | **< 15 ms** (binary `sync:LIST` over TCP) | 300 – 1,100 ms (`adb.exe shell ls -la`) |
+| **Device Hot-Plug Detection** | **Instant, 0% CPU** (`host:track-devices-l`) | Polling `adb devices` every 1–3 s |
+| **Device-to-Device Copy** | **Direct RAM stream** (`RECV` → `SEND`) | Pull to PC temp disk → push back |
+| **Batch Operations** | **Single round-trip** (`mkdir -p`, `rm -rf`, `mv`) | N sequential `adb.exe` spawns |
+| **Large Folder Rendering** | **60 FPS virtualized** (`@tanstack/react-virtual`) | DOM freezes past ~1,000 entries |
+| **Memory Footprint** | **Native WebView2 + Rust** (~40–70 MB) | Electron / JVM (~350 MB – 1.5 GB+) |
+
+---
+
+## ✨ Feature Showcase
+
+### 📂 Multi-Device File Explorer
+- **Side-by-Side Split Panels & Multi-Tabs**: Inspect multiple Android devices or directories simultaneously with independent navigation history, bookmarks, and quick-jump paths.
+- **Native Drag & Drop**: Drag files directly from Windows Explorer onto any device panel, or drag between device tabs/panels to copy (`Ctrl`) or move.
+- **Instant Filtering & Deep Search**: Zero-latency client-side filtering (`Ctrl+F`) plus recursive on-device search (`Ctrl+Shift+F`) and inline file preview (`Space`).
+- **Root (`su`) Support & Permissions**: Toggle root mode per panel, inspect/edit POSIX permissions (`chmod`), and handle symlinks cleanly.
+
+### 📺 Low-Lag H.264 Screen Mirroring
+- **Hardware-Accelerated Live Stream**: Streams H.264 video directly from the device with crisp framing and responsive touch/key injection.
+- **Instant Screenshots & Controls**: Capture lossless PNGs or interact with your physical device without taking your hands off the keyboard.
+
+### 🧩 Android Studio-Grade Layout Inspector
+- **Live UI Hierarchy Tree**: Captures and parses the active window's `uiautomator` view hierarchy with full node attributes (`resource-id`, `class`, `bounds`, `text`, `content-desc`, flags).
+- **Interactive Bounding-Box Overlay**: Click any element on the device preview to highlight its exact node in the tree — or select a node to inspect dimensions, margins, and view properties.
+
+### 📦 Package Manager
+- **Full App Inventory**: Browse User and System packages with instant search, version info, APK path, and permissions.
+- **One-Click Actions**: Install `.apk` files, extract/pull APKs to PC, launch main activity, force-stop, clear data, disable/enable, or uninstall.
+
+### 📜 Live Streaming Logcat
+- **Real-Time Ring-Buffered Stream**: Streams `logcat` over TCP without dropping frames or locking up the UI.
+- **Precision Filtering**: Filter by log level (`V / D / I / W / E / F`), tag, PID/package, or free-text search, with pause, clear, and export.
+
+### 💻 Interactive ADB Shell
+- **Built-In Device Terminal**: Run shell commands directly against the active device with command history, ANSI-clean output, and root toggle — no external terminal window needed.
+
+### 📊 Device Dashboard & Permission Lint
+- **Single-Round-Trip Telemetry**: Battery health/temperature, CPU/RAM utilization, storage partitions, Android OS/SDK/ABI, IP address, and display metrics fetched in one batched query.
+- **Permission Lint**: Audit dangerous and runtime permissions across installed apps at a glance.
+
+### 📡 Wireless ADB & Quick Controls
+- **Effortless Wi-Fi Pairing**: Connect over `adb tcpip 5555` or Android 11+ wireless pairing (`ip:port` + pairing code) straight from the UI.
+- **Quick Device Controls**: Volume, power, navigation keys, screen awake toggle, reboot (`system` / `recovery` / `bootloader`), and dark/light theme.
+
+### ⌘ Command Palette (`Ctrl+K`)
+- **Keyboard-First Workflow**: Press `Ctrl+K` anywhere to jump to panels, trigger device actions, switch dock views, connect wireless devices, or run power commands in milliseconds.
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    subgraph UI["Frontend — React 19 + TypeScript + Tailwind CSS v4"]
+        A[Multi-Panel Virtualized Explorer<br/>@tanstack/react-virtual] --> S[Zustand State Store]
+        B[DevTools Dock<br/>Mirror · Layout · Logcat · Shell · Packages] --> S
+        C[Command Palette & Shortcuts] --> S
+    end
+
+    subgraph Core["Native Backend — Rust + Tauri v2 (Tokio Async)"]
+        T[Tauri IPC Commands & Event Streams]
+        P[Direct ADB TCP Client<br/>protocol.rs · sync.rs · shell.rs · devtools.rs · apk.rs]
+        Q[Async Task Manager<br/>Progress · Cancel · Device-to-Device Stream]
+        T --> P
+        T --> Q
+        Q --> P
+    end
+
+    subgraph ADB["Local ADB Daemon — 127.0.0.1:5037"]
+        D[(adbd Server<br/>host:track-devices-l · sync: · shell:)]
+    end
+
+    subgraph Devices["Connected Android Devices"]
+        M1[USB Device / Emulator]
+        M2[Wireless ADB Device]
+    end
+
+    S <-->|IPC & Events| T
+    P <==>|Raw TCP Binary Protocol| D
+    D <--> M1
+    D <--> M2
+```
+
+---
+
+## 🚀 Quick Start
+
+### Option 1: Download Pre-Built Installer (Recommended)
+
+Grab the latest Windows release directly from **[GitHub Releases](https://github.com/Natxus0898/Device-Explorer/releases/latest)**:
+
+- **NSIS Setup (`Device Explorer_*_x64-setup.exe`)** — Fast per-user Windows installer.
+- **MSI Installer (`Device Explorer_*_x64_en-US.msi`)** — Enterprise-friendly Windows Installer package.
+- **Portable (`Device-Explorer-windows-x64-portable.exe`)** — Zero-install standalone executable.
+
+> **Prerequisite:** Make sure Android Platform Tools (`adb`) is installed and running (or available in your `PATH`), and USB Debugging is enabled on your Android device.
+
+### Option 2: Build from Source
+
+#### Prerequisites
+- [Bun](https://bun.sh/) (`>= 1.1`)
+- [Rust](https://rustup.rs/) (`stable` toolchain)
+- [Tauri v2 Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows) (MSVC Build Tools & WebView2)
+
+#### Run in Development Mode
+```powershell
+git clone https://github.com/Natxus0898/Device-Explorer.git
+cd Device-Explorer
+bun install
+bun run tauri dev
+```
+
+#### Build Production Installers
+```powershell
+bun run tauri build --bundles nsis,msi
+```
+
+#### Run Tests
+```powershell
+cd src-tauri
+cargo test --lib
+
+# Live device E2E & latency benchmark (requires a connected ADB device):
+cargo test --test live_device_e2e -- --nocapture
+```
+
+---
+
+## ⌨️ Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl + K` | Open Command Palette |
+| `Ctrl + L` | Focus directory path bar |
+| `Ctrl + F` | Filter current folder instantaneously |
+| `Ctrl + Shift + F` | Open recursive device search |
+| `F5` | Force refresh active tab |
+| `Alt + Left` / `Alt + Right` | Navigate Back / Forward |
+| `Alt + Up` or `Backspace` | Go to parent directory |
+| `Ctrl + T` / `Ctrl + W` | Open new tab / Close active tab |
+| `Ctrl + Shift + T` | Reopen last closed tab |
+| `Ctrl + Shift + N` | Create new folder |
+| `Ctrl + C` / `Ctrl + X` / `Ctrl + V` | Copy / Cut / Paste selected items |
+| `F2` | Rename selected file or folder |
+| `Delete` | Delete selected items |
+| `Space` | Quick-preview selected file |
+
+---
+
+## 👨‍💻 Author & Credits
+
+Designed, architected, and crafted by **[Natxus0898](https://github.com/Natxus0898)**.
+
+- **Repository:** [https://github.com/Natxus0898/Device-Explorer](https://github.com/Natxus0898/Device-Explorer)
+- **Issues & Feature Requests:** [GitHub Issues](https://github.com/Natxus0898/Device-Explorer/issues)
+- **License:** Released under the [MIT License](LICENSE) — `Copyright (c) 2026 Natxus0898`.
+
+<p align="center">
+  If Device Explorer saves you time every day, consider giving the repo a ⭐ on GitHub!
+</p>

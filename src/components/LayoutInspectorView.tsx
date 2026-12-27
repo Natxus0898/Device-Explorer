@@ -1,0 +1,1198 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
+import {
+  Box,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Crosshair,
+  Download,
+  Eye,
+  FileJson,
+  Layers,
+  Loader2,
+  Maximize2,
+  MousePointerClick,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Smartphone,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { api } from "../lib/api";
+import { useExplorerStore } from "../store/useExplorerStore";
+import type { LayoutCaptureResponse, LayoutNode } from "../types";
+
+export interface LayoutInspectorViewProps {
+  serial?: string;
+}
+
+interface FlatTreeRow {
+  node: LayoutNode;
+  hasChildren: boolean;
+  isMatch: boolean;
+}
+
+interface HoverTooltipState {
+  node: LayoutNode;
+  clientX: number;
+  clientY: number;
+}
+
+function flattenNodes(root: LayoutNode): LayoutNode[] {
+  const list: LayoutNode[] = [];
+  const visit = (n: LayoutNode) => {
+    list.push(n);
+    for (const c of n.children) visit(c);
+  };
+  visit(root);
+  return list;
+} 
+
+function buildParentMap(root: LayoutNode): Map<string, string | null> {
+  const map = new Map<string, string | null>();
+  const visit = (n: LayoutNode, parentId: string | null) => {
+    map.set(n.id, parentId);
+    for (const c of n.children) visit(c, n.id);
+  };
+  visit(root, null);
+  return map;
+}
+
+function shortResourceId(resourceId: string): string {
+  if (!resourceId) return "";
+  const idx = resourceId.indexOf(":id/");
+  if (idx >= 0) return `@id/${resourceId.slice(idx + 4)}`;
+  return resourceId;
+}
+
+function nodeArea(n: LayoutNode): number {
+  return Math.max(0, n.bounds.width) * Math.max(0, n.bounds.height);
+}
+
+function nodeContains(n: LayoutNode, x: number, y: number): boolean {
+  const b = n.bounds;
+  return b.width > 0 && b.height > 0 && x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+}
+
+function matchesQuery(n: LayoutNode, q: string): boolean {
+  if (!q) return false;
+  return (
+    n.className.toLowerCase().includes(q) ||
+    n.shortClass.toLowerCase().includes(q) ||
+    n.resourceId.toLowerCase().includes(q) ||
+    n.text.toLowerCase().includes(q) ||
+    n.contentDesc.toLowerCase().includes(q)
+  );
+}
+
+function classColorClass(shortClass: string): string {
+  const c = shortClass.toLowerCase();
+  if (c.includes("text") || c.includes("edit")) {
+    return "text-sky-600 dark:text-sky-400";
+  }
+  if (c.includes("button") || c.includes("switch") || c.includes("check")) {
+    return "text-emerald-600 dark:text-emerald-400";
+  }
+  if (c.includes("image") || c.includes("icon")) {
+    return "text-amber-600 dark:text-amber-400";
+  }
+  if (c.includes("layout") || c.includes("recycler") || c.includes("scroll") || c.includes("pager")) {
+    return "text-indigo-600 dark:text-indigo-400";
+  }
+  return "text-zinc-700 dark:text-zinc-300";
+}
+
+const STATE_PILLS: Array<{ key: keyof LayoutNode; label: string }> = [
+  { key: "clickable", label: "clickable" },
+  { key: "enabled", label: "enabled" },
+  { key: "focused", label: "focused" },
+  { key: "focusable", label: "focusable" },
+  { key: "scrollable", label: "scrollable" },
+  { key: "checked", label: "checked" },
+  { key: "selected", label: "selected" },
+  { key: "longClickable", label: "longClickable" },
+  { key: "password", label: "password" },
+];
+
+export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
+  serial: propSerial,
+}) => {
+  const devices = useExplorerStore((s) => s.devices);
+  const panels = useExplorerStore((s) => s.panels);
+  const activePanelId = useExplorerStore((s) => s.activePanelId);
+  const addToast = useExplorerStore((s) => s.addToast);
+
+  const onlineDevices = useMemo(
+    () => devices.filter((d) => d.state === "device"),
+    [devices]
+  );
+  const activePanel = useMemo(
+    () => panels.find((p) => p.id === activePanelId) ?? panels[0],
+    [panels, activePanelId]
+  );
+  const fallbackSerial = activePanel?.serial || onlineDevices[0]?.serial || "";
+  const [selectedSerial, setSelectedSerial] = useState<string>(
+    propSerial ?? fallbackSerial
+  );
+
+  useEffect(() => {
+    if (propSerial !== undefined) {
+      setSelectedSerial(propSerial);
+    } else if (
+      fallbackSerial &&
+      (!selectedSerial || !onlineDevices.some((d) => d.serial === selectedSerial))
+    ) {
+      setSelectedSerial(fallbackSerial);
+    }
+  }, [propSerial, fallbackSerial, onlineDevices, selectedSerial]);
+
+  const serial = propSerial ?? selectedSerial;
+
+  // Capture state
+  const [capture, setCapture] = useState<LayoutCaptureResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Selection & hover state
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [hoverTooltip, setHoverTooltip] = useState<HoverTooltipState | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [searchQuery, setSearchQuery] = useState("");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // View toggles
+  const [showAllBounds, setShowAllBounds] = useState(true);
+  const [clickableOnly, setClickableOnly] = useState(false);
+  const [layers3D, setLayers3D] = useState(false);
+  const [zoom, setZoom] = useState<number>(1); // 1 = Fit / 100%
+  const [narrowTab, setNarrowTab] = useState<"tree" | "attrs">("tree");
+
+  // Responsive width observer
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [isWide, setIsWide] = useState(true);
+  const treeRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const cycleRef = useRef<{ x: number; y: number; index: number }>({
+    x: -1,
+    y: -1,
+    index: 0,
+  });
+
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 900;
+      setIsWide(w >= 780);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const allNodes = useMemo(
+    () => (capture ? flattenNodes(capture.root) : []),
+    [capture]
+  );
+
+  const nodeById = useMemo(() => {
+    const map = new Map<string, LayoutNode>();
+    for (const n of allNodes) map.set(n.id, n);
+    return map;
+  }, [allNodes]);
+
+  const parentMap = useMemo(
+    () => (capture ? buildParentMap(capture.root) : new Map<string, string | null>()),
+    [capture]
+  );
+
+  const selectedNode = selectedId ? nodeById.get(selectedId) ?? null : null;
+  const hoveredNode = hoveredId ? nodeById.get(hoveredId) ?? null : null;
+
+  const expandAncestors = useCallback(
+    (nodeId: string) => {
+      setExpandedIds((prev) => {
+        const next = new Set(prev);
+        let cur = parentMap.get(nodeId) ?? null;
+        while (cur) {
+          next.add(cur);
+          cur = parentMap.get(cur) ?? null;
+        }
+        return next;
+      });
+    },
+    [parentMap]
+  );
+
+  const selectNodeAndReveal = useCallback(
+    (nodeId: string) => {
+      setSelectedId(nodeId);
+      expandAncestors(nodeId);
+      requestAnimationFrame(() => {
+        const el = treeRowRefs.current.get(nodeId);
+        el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    },
+    [expandAncestors]
+  );
+
+  const handleCapture = useCallback(async () => {
+    if (!serial) {
+      addToast("error", "No connected device available");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.captureLayoutHierarchy(serial);
+      setCapture(res);
+      setSelectedId(res.root.id);
+      setHoveredId(null);
+      setHoverTooltip(null);
+      // Auto-expand top 3 levels for immediate clarity
+      const initialExpanded = new Set<string>();
+      const walk = (n: LayoutNode) => {
+        if (n.depth <= 2 && n.children.length > 0) {
+          initialExpanded.add(n.id);
+        }
+        for (const c of n.children) walk(c);
+      };
+      walk(res.root);
+      setExpandedIds(initialExpanded);
+    } catch (err) {
+      const msg = String(err);
+      setError(msg);
+      addToast("error", `Layout capture failed: ${msg}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [addToast, serial]);
+
+  // Search matching & visible tree rows
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const { matchIds, ancestorOfMatchIds } = useMemo(() => {
+    const matches = new Set<string>();
+    const ancestors = new Set<string>();
+    if (!normalizedQuery) {
+      return { matchIds: matches, ancestorOfMatchIds: ancestors };
+    }
+    for (const n of allNodes) {
+      if (matchesQuery(n, normalizedQuery)) {
+        matches.add(n.id);
+        let p = parentMap.get(n.id) ?? null;
+        while (p) {
+          ancestors.add(p);
+          p = parentMap.get(p) ?? null;
+        }
+      }
+    }
+    return { matchIds: matches, ancestorOfMatchIds: ancestors };
+  }, [allNodes, normalizedQuery, parentMap]);
+
+  const visibleTreeRows = useMemo<FlatTreeRow[]>(() => {
+    if (!capture) return [];
+    const rows: FlatTreeRow[] = [];
+    const visit = (n: LayoutNode) => {
+      const isMatch = matchIds.has(n.id);
+      const isAncestor = ancestorOfMatchIds.has(n.id);
+      if (normalizedQuery && !isMatch && !isAncestor) return;
+
+      const hasChildren = n.children.length > 0;
+      rows.push({ node: n, hasChildren, isMatch });
+
+      if (hasChildren && (normalizedQuery ? isAncestor || isMatch : expandedIds.has(n.id))) {
+        for (const c of n.children) visit(c);
+      }
+    };
+    visit(capture.root);
+    return rows;
+  }, [capture, expandedIds, matchIds, ancestorOfMatchIds, normalizedQuery]);
+
+  // Overlay nodes filtered by clickableOnly
+  const overlayNodes = useMemo(() => {
+    if (!capture) return [];
+    return allNodes.filter((n) => {
+      if (n.bounds.width <= 0 || n.bounds.height <= 0) return false;
+      if (clickableOnly && !n.clickable) return false;
+      return true;
+    });
+  }, [allNodes, capture, clickableOnly]);
+
+  const findNodesAtPoint = useCallback(
+    (x: number, y: number): LayoutNode[] => {
+      const candidates = allNodes.filter((n) => {
+        if (!nodeContains(n, x, y)) return false;
+        if (clickableOnly && !n.clickable) return false;
+        return true;
+      });
+      // Sort deepest / smallest-area first
+      candidates.sort((a, b) => {
+        const areaDiff = nodeArea(a) - nodeArea(b);
+        if (areaDiff !== 0) return areaDiff;
+        return b.depth - a.depth;
+      });
+      return candidates;
+    },
+    [allNodes, clickableOnly]
+  );
+
+  const mapSvgCoords = useCallback(
+    (e: React.MouseEvent<SVGSVGElement>): { x: number; y: number } | null => {
+      if (!capture) return null;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const x = ((e.clientX - rect.left) / rect.width) * capture.screenWidth;
+      const y = ((e.clientY - rect.top) / rect.height) * capture.screenHeight;
+      return { x, y };
+    },
+    [capture]
+  );
+
+  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const pt = mapSvgCoords(e);
+    if (!pt) return;
+    const hits = findNodesAtPoint(pt.x, pt.y);
+    const top = hits[0] ?? null;
+    setHoveredId(top?.id ?? null);
+    if (top) {
+      setHoverTooltip({ node: top, clientX: e.clientX, clientY: e.clientY });
+    } else {
+      setHoverTooltip(null);
+    }
+  };
+
+  const handleSvgMouseLeave = () => {
+    setHoveredId(null);
+    setHoverTooltip(null);
+  };
+
+  const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    const pt = mapSvgCoords(e);
+    if (!pt) return;
+    const hits = findNodesAtPoint(pt.x, pt.y);
+    if (hits.length === 0) return;
+
+    let pickIdx = 0;
+    if (e.shiftKey) {
+      const prev = cycleRef.current;
+      const sameSpot = Math.hypot(pt.x - prev.x, pt.y - prev.y) < 18;
+      pickIdx = sameSpot ? (prev.index + 1) % hits.length : hits.length > 1 ? 1 : 0;
+      cycleRef.current = { x: pt.x, y: pt.y, index: pickIdx };
+      addToast(
+        "info",
+        `Layer ${pickIdx + 1}/${hits.length}: ${hits[pickIdx].shortClass}`
+      );
+    } else {
+      cycleRef.current = { x: pt.x, y: pt.y, index: 0 };
+    }
+
+    selectNodeAndReveal(hits[pickIdx].id);
+  };
+
+  const toggleExpand = (nodeId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  };
+
+  const expandAll = () => {
+    const next = new Set<string>();
+    for (const n of allNodes) {
+      if (n.children.length > 0) next.add(n.id);
+    }
+    setExpandedIds(next);
+  };
+
+  const collapseAll = () => {
+    if (!capture) return;
+    setExpandedIds(new Set([capture.root.id]));
+  };
+
+  const copyValue = async (key: string, value: string, label: string) => {
+    if (!value) {
+      addToast("info", `${label} is empty`);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      addToast("success", `Copied ${label}`);
+      window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur));
+      }, 1500);
+    } catch {
+      addToast("error", `Failed to copy ${label}`);
+    }
+  };
+
+  const handleTapSelectedCenter = async () => {
+    if (!serial || !selectedNode) return;
+    const cx = Math.round(
+      selectedNode.bounds.left + selectedNode.bounds.width / 2
+    );
+    const cy = Math.round(
+      selectedNode.bounds.top + selectedNode.bounds.height / 2
+    );
+    try {
+      await api.sendTouchTap(serial, cx, cy);
+      addToast("success", `Tapped (${cx}, ${cy}) on device`);
+    } catch (err) {
+      addToast("error", `Tap failed: ${String(err)}`);
+    }
+  };
+
+  const handleExport = async (format: "xml" | "json") => {
+    if (!capture) return;
+    try {
+      const safePkg = (capture.activePackage || "layout").replace(
+        /[^a-zA-Z0-9._-]/g,
+        "_"
+      );
+      const targetPath = await save({
+        defaultPath: `${safePkg}_hierarchy.${format}`,
+        filters: [
+          {
+            name: format === "xml" ? "Android UI XML" : "Layout JSON",
+            extensions: [format],
+          },
+        ],
+      });
+      if (!targetPath) return;
+      const content =
+        format === "xml"
+          ? capture.rawXml
+          : JSON.stringify(
+              {
+                activePackage: capture.activePackage,
+                activeActivity: capture.activeActivity,
+                screenWidth: capture.screenWidth,
+                screenHeight: capture.screenHeight,
+                density: capture.density,
+                nodeCount: capture.nodeCount,
+                root: capture.root,
+              },
+              null,
+              2
+            );
+      await api.exportTextFile(content, targetPath);
+      addToast("success", `Exported ${format.toUpperCase()} hierarchy`);
+    } catch (err) {
+      addToast("error", `Export failed: ${String(err)}`);
+    }
+  };
+
+  const toggleBtnCls = (active: boolean) =>
+    `h-7 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 border transition-colors cursor-pointer ${
+      active
+        ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-600 dark:text-indigo-400"
+        : "bg-zinc-100 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+    }`;
+
+  const renderTreePane = () => (
+    <div className="h-full flex flex-col bg-white dark:bg-[#111114] min-h-0">
+      {/* Tree Search Header */}
+      <div className="shrink-0 p-2 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-1.5">
+        <div className="relative flex-1 min-w-0">
+          <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter class, @id, text, desc…"
+            className="w-full h-7 pl-7 pr-6 rounded-md text-xs bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+              title="Clear search"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+        {normalizedQuery && (
+          <span className="shrink-0 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 text-[10px] font-mono">
+            {matchIds.size}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={expandAll}
+          className="h-7 px-1.5 rounded-md text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+          title="Expand all nodes"
+        >
+          All
+        </button>
+        <button
+          type="button"
+          onClick={collapseAll}
+          className="h-7 px-1.5 rounded-md text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+          title="Collapse tree"
+        >
+          Min
+        </button>
+      </div>
+
+      {/* Tree Rows */}
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto py-1 font-mono text-[11px]">
+        {visibleTreeRows.length === 0 ? (
+          <div className="h-full flex items-center justify-center text-xs text-zinc-400 font-sans p-4">
+            {capture ? "No matching nodes" : "Capture a screen to inspect hierarchy"}
+          </div>
+        ) : (
+          visibleTreeRows.map(({ node, hasChildren, isMatch }) => {
+            const isSelected = node.id === selectedId;
+            const isHovered = node.id === hoveredId;
+            const isExpanded = normalizedQuery ? true : expandedIds.has(node.id);
+            const resShort = shortResourceId(node.resourceId);
+
+            return (
+              <div
+                key={node.id}
+                className={`flex items-center pr-2 transition-colors ${
+                  isSelected
+                    ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                    : isHovered
+                    ? "bg-cyan-500/10"
+                    : "hover:bg-zinc-100 dark:hover:bg-zinc-800/60"
+                }`}
+                style={{ paddingLeft: `${Math.min(node.depth * 12, 180) + 6}px` }}
+                onMouseEnter={() => setHoveredId(node.id)}
+                onMouseLeave={() =>
+                  setHoveredId((cur) => (cur === node.id ? null : cur))
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() => hasChildren && toggleExpand(node.id)}
+                  className={`w-4 h-6 shrink-0 flex items-center justify-center text-zinc-400 ${
+                    hasChildren ? "hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer" : "opacity-0 pointer-events-none"
+                  }`}
+                >
+                  {isExpanded ? (
+                    <ChevronDown className="w-3 h-3" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3" />
+                  )}
+                </button>
+
+                <button
+                  ref={(el) => {
+                    if (el) treeRowRefs.current.set(node.id, el);
+                    else treeRowRefs.current.delete(node.id);
+                  }}
+                  type="button"
+                  onClick={() => setSelectedId(node.id)}
+                  className="flex-1 min-w-0 h-6 flex items-center gap-1.5 text-left truncate cursor-pointer"
+                >
+                  <span
+                    className={`font-semibold shrink-0 ${
+                      isMatch
+                        ? "bg-amber-400/25 text-amber-700 dark:text-amber-300 px-0.5 rounded"
+                        : classColorClass(node.shortClass)
+                    }`}
+                  >
+                    {node.shortClass}
+                  </span>
+
+                  {resShort && (
+                    <span className="text-purple-600 dark:text-purple-400 truncate max-w-[140px]">
+                      {resShort}
+                    </span>
+                  )}
+
+                  {node.text && (
+                    <span className="text-zinc-500 dark:text-zinc-400 truncate max-w-[120px]">
+                      &ldquo;{node.text}&rdquo;
+                    </span>
+                  )}
+
+                  {node.clickable && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-auto"
+                      title="Clickable"
+                    />
+                  )}
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+
+  const renderAttributesPane = () => {
+    if (!selectedNode) {
+      return (
+        <div className="h-full flex items-center justify-center bg-white dark:bg-[#111114] text-xs text-zinc-400 p-4">
+          Select a node on the screen or in the tree
+        </div>
+      );
+    }
+
+    const b = selectedNode.bounds;
+    const boundsStr = `[${b.left},${b.top}][${b.right},${b.bottom}]`;
+    const centerX = Math.round(b.left + b.width / 2);
+    const centerY = Math.round(b.top + b.height / 2);
+
+    const propsList: Array<{ label: string; value: string; mono?: boolean }> = [
+      { label: "Class", value: selectedNode.className, mono: true },
+      { label: "Resource ID", value: selectedNode.resourceId || "—", mono: true },
+      { label: "Package", value: selectedNode.packageName || "—", mono: true },
+      { label: "Text", value: selectedNode.text || "—" },
+      { label: "Content Desc", value: selectedNode.contentDesc || "—" },
+      { label: "Bounds", value: boundsStr, mono: true },
+      { label: "Size (W×H)", value: `${b.width} × ${b.height} px`, mono: true },
+      { label: "Center (X,Y)", value: `(${centerX}, ${centerY})`, mono: true },
+      { label: "Depth", value: String(selectedNode.depth), mono: true },
+      { label: "XPath", value: selectedNode.xpath, mono: true },
+    ];
+
+    return (
+      <div className="h-full flex flex-col bg-white dark:bg-[#111114] min-h-0 overflow-y-auto">
+        {/* Selected Node Header + Quick Actions */}
+        <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                {selectedNode.shortClass}
+              </div>
+              {selectedNode.resourceId && (
+                <div className="text-[10px] font-mono text-purple-600 dark:text-purple-400 truncate">
+                  {shortResourceId(selectedNode.resourceId)}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleTapSelectedCenter()}
+              className="shrink-0 h-7 px-2.5 rounded-md text-[11px] font-medium bg-indigo-500 hover:bg-indigo-600 text-white flex items-center gap-1 shadow-sm transition-colors cursor-pointer"
+              title={`Send tap at (${centerX}, ${centerY})`}
+            >
+              <Crosshair className="w-3 h-3" />
+              <span>Tap Center</span>
+            </button>
+          </div>
+
+          {/* Copy Action Buttons */}
+          <div className="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              onClick={() =>
+                void copyValue("resId", selectedNode.resourceId, "Resource ID")
+              }
+              className="h-6 px-1.5 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 flex items-center justify-center gap-1 cursor-pointer"
+            >
+              {copiedKey === "resId" ? (
+                <Check className="w-3 h-3 text-emerald-500" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>Copy ID</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void copyValue("xpath", selectedNode.xpath, "XPath")
+              }
+              className="h-6 px-1.5 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 flex items-center justify-center gap-1 cursor-pointer"
+            >
+              {copiedKey === "xpath" ? (
+                <Check className="w-3 h-3 text-emerald-500" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>Copy XPath</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyValue("bounds", boundsStr, "Bounds")}
+              className="h-6 px-1.5 rounded text-[10px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 flex items-center justify-center gap-1 cursor-pointer"
+            >
+              {copiedKey === "bounds" ? (
+                <Check className="w-3 h-3 text-emerald-500" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>Bounds</span>
+            </button>
+          </div>
+        </div>
+
+        {/* State Pills */}
+        <div className="shrink-0 p-2.5 border-b border-zinc-200 dark:border-zinc-800">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
+            State Flags
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {STATE_PILLS.map(({ key, label }) => {
+              const active = Boolean(selectedNode[key]);
+              return (
+                <span
+                  key={label}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                    active
+                      ? "bg-indigo-500/15 border-indigo-500/35 text-indigo-600 dark:text-indigo-300 font-medium"
+                      : "bg-zinc-50 dark:bg-[#18181b] border-zinc-200 dark:border-zinc-800 text-zinc-400 dark:text-zinc-600"
+                  }`}
+                >
+                  {label}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Property Table */}
+        <div className="flex-1 p-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
+            Attributes
+          </div>
+          <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden divide-y divide-zinc-200 dark:divide-zinc-800/80">
+            {propsList.map((row) => (
+              <div
+                key={row.label}
+                className="grid grid-cols-[92px_1fr] gap-2 px-2 py-1.5 text-[11px] bg-zinc-50/50 dark:bg-[#18181b]/40"
+              >
+                <span className="text-zinc-500 dark:text-zinc-400 font-medium truncate">
+                  {row.label}
+                </span>
+                <span
+                  className={`text-zinc-900 dark:text-zinc-100 break-all select-text ${
+                    row.mono ? "font-mono text-[10.5px]" : ""
+                  }`}
+                >
+                  {row.value}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      className="h-full w-full flex flex-col bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 overflow-hidden select-none"
+    >
+      {/* Top Toolbar */}
+      <div className="shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-2">
+        {/* Left: Capture + Active Activity Pill */}
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            disabled={!serial || loading}
+            onClick={() => void handleCapture()}
+            className="h-7 px-3 rounded-md text-xs font-medium bg-indigo-500 hover:bg-indigo-600 disabled:opacity-40 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer shrink-0"
+          >
+            {loading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span>{capture ? "Refresh" : "Capture"}</span>
+          </button>
+
+          {propSerial === undefined && onlineDevices.length > 1 && (
+            <select
+              value={serial}
+              onChange={(e) => setSelectedSerial(e.target.value)}
+              className="h-7 px-2 rounded-md text-[11px] font-medium bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[130px]"
+            >
+              {onlineDevices.map((d) => (
+                <option key={d.serial} value={d.serial}>
+                  {d.model || d.serial}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {capture && (
+            <div
+              className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[11px] min-w-0 max-w-[240px]"
+              title={`${capture.activePackage} / ${capture.activeActivity}`}
+            >
+              <Smartphone className="w-3 h-3 text-indigo-500 shrink-0" />
+              <span className="font-mono truncate text-zinc-700 dark:text-zinc-200">
+                {capture.activePackage || "unknown"}
+              </span>
+            </div>
+          )}
+
+          {capture && (
+            <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0">
+              {capture.nodeCount} nodes · {capture.elapsedMs}ms
+            </span>
+          )}
+        </div>
+
+        {/* Center: View Toggles + Zoom */}
+        <div className="flex items-center gap-1 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowAllBounds((v) => !v)}
+            className={toggleBtnCls(showAllBounds)}
+            title="Toggle all node bounds overlay"
+          >
+            <Eye className="w-3 h-3" />
+            <span className="hidden sm:inline">All Bounds</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setClickableOnly((v) => !v)}
+            className={toggleBtnCls(clickableOnly)}
+            title="Filter overlay & picking to clickable nodes"
+          >
+            <MousePointerClick className="w-3 h-3" />
+            <span className="hidden sm:inline">Clickable</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setLayers3D((v) => !v)}
+            className={toggleBtnCls(layers3D)}
+            title="Toggle subtle 3D layer depth perspective"
+          >
+            <Layers className="w-3 h-3" />
+            <span className="hidden sm:inline">3D Layers</span>
+          </button>
+
+          <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
+
+          <div className="flex items-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-[#18181b] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
+              className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+              title="Zoom out"
+            >
+              <ZoomOut className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(1)}
+              className="h-7 px-1.5 text-[10px] font-mono text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+              title="Reset to Fit (100%)"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
+              className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+              title="Zoom in"
+            >
+              <ZoomIn className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(1)}
+              className="h-7 px-1.5 border-l border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+              title="Fit to view"
+            >
+              <Maximize2 className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+
+        {/* Right: Export XML / JSON */}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={!capture}
+            onClick={() => void handleExport("xml")}
+            className="h-7 px-2 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
+            title="Export UI hierarchy as XML"
+          >
+            <Code2 className="w-3 h-3" />
+            <span>XML</span>
+          </button>
+          <button
+            type="button"
+            disabled={!capture}
+            onClick={() => void handleExport("json")}
+            className="h-7 px-2 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
+            title="Export UI hierarchy as JSON"
+          >
+            <FileJson className="w-3 h-3" />
+            <span>JSON</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Workspace: 3-Pane Wide or Stacked/Tabbed Narrow */}
+      <div
+        className={`flex-1 min-h-0 flex overflow-hidden ${
+          isWide ? "flex-row" : "flex-col"
+        }`}
+      >
+        {/* Pane 1: Interactive Device Screen Canvas */}
+        <div
+          className={`relative flex items-center justify-center overflow-auto bg-zinc-100/70 dark:bg-[#09090b] p-4 ${
+            isWide
+              ? "w-[38%] min-w-[280px] border-r border-zinc-200 dark:border-zinc-800"
+              : "h-[46%] shrink-0 border-b border-zinc-200 dark:border-zinc-800"
+          }`}
+        >
+          {capture ? (
+            <div
+              className="relative inline-block transition-transform duration-300 ease-out"
+              style={{
+                transform: layers3D
+                  ? `perspective(1200px) rotateY(-14deg) rotateX(6deg) scale(${zoom})`
+                  : `scale(${zoom})`,
+                transformOrigin: "center center",
+              }}
+            >
+              <img
+                src={`data:image/png;base64,${capture.screenshotBase64}`}
+                alt="Device layout capture"
+                draggable={false}
+                className="block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto rounded-lg shadow-xl border border-zinc-300 dark:border-zinc-800 bg-black"
+                style={{
+                  maxHeight: isWide ? "calc(100vh - 170px)" : "36vh",
+                }}
+              />
+
+              {/* Exact-Coordinate SVG Overlay */}
+              <svg
+                viewBox={`0 0 ${capture.screenWidth} ${capture.screenHeight}`}
+                preserveAspectRatio="none"
+                onMouseMove={handleSvgMouseMove}
+                onMouseLeave={handleSvgMouseLeave}
+                onClick={handleSvgClick}
+                className="absolute inset-0 w-full h-full rounded-lg cursor-crosshair"
+              >
+                {/* All / Clickable Bounds */}
+                {showAllBounds &&
+                  overlayNodes.map((n) => {
+                    const offset = layers3D ? n.depth * 1.6 : 0;
+                    return (
+                      <rect
+                        key={n.id}
+                        x={n.bounds.left + offset}
+                        y={n.bounds.top - offset}
+                        width={n.bounds.width}
+                        height={n.bounds.height}
+                        fill="none"
+                        stroke={
+                          n.clickable
+                            ? "rgba(16, 185, 129, 0.45)"
+                            : "rgba(148, 163, 184, 0.28)"
+                        }
+                        strokeWidth={Math.max(1.5, capture.screenWidth / 540)}
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    );
+                  })}
+
+                {/* Hovered Node Highlight (Dashed Cyan) */}
+                {hoveredNode && hoveredNode.id !== selectedId && (
+                  <rect
+                    x={
+                      hoveredNode.bounds.left +
+                      (layers3D ? hoveredNode.depth * 1.6 : 0)
+                    }
+                    y={
+                      hoveredNode.bounds.top -
+                      (layers3D ? hoveredNode.depth * 1.6 : 0)
+                    }
+                    width={hoveredNode.bounds.width}
+                    height={hoveredNode.bounds.height}
+                    fill="rgba(6, 182, 212, 0.12)"
+                    stroke="#06b6d4"
+                    strokeWidth={2}
+                    strokeDasharray="6 4"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
+
+                {/* Selected Node Highlight (Bright Indigo + Dimension Callout) */}
+                {selectedNode && (
+                  <g>
+                    <rect
+                      x={
+                        selectedNode.bounds.left +
+                        (layers3D ? selectedNode.depth * 1.6 : 0)
+                      }
+                      y={
+                        selectedNode.bounds.top -
+                        (layers3D ? selectedNode.depth * 1.6 : 0)
+                      }
+                      width={selectedNode.bounds.width}
+                      height={selectedNode.bounds.height}
+                      fill="rgba(99, 102, 241, 0.18)"
+                      stroke="#6366f1"
+                      strokeWidth={2.5}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    {/* Dimension Callout */}
+                    {(() => {
+                      const b = selectedNode.bounds;
+                      const label = `${b.width}×${b.height} @ ${b.left},${b.top}`;
+                      const fontSize = Math.max(22, capture.screenWidth * 0.024);
+                      const padX = fontSize * 0.45;
+                      const boxW = label.length * fontSize * 0.58 + padX * 2;
+                      const boxH = fontSize * 1.45;
+                      const bx = Math.min(
+                        Math.max(4, b.left),
+                        Math.max(4, capture.screenWidth - boxW - 4)
+                      );
+                      const by =
+                        b.top > boxH + 8
+                          ? b.top - boxH - 6
+                          : Math.min(capture.screenHeight - boxH - 4, b.bottom + 6);
+                      return (
+                        <g>
+                          <rect
+                            x={bx}
+                            y={by}
+                            width={boxW}
+                            height={boxH}
+                            rx={fontSize * 0.25}
+                            fill="#4f46e5"
+                          />
+                          <text
+                            x={bx + padX}
+                            y={by + fontSize * 1.05}
+                            fill="#ffffff"
+                            fontSize={fontSize}
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                            fontWeight="600"
+                          >
+                            {label}
+                          </text>
+                        </g>
+                      );
+                    })()}
+                  </g>
+                )}
+              </svg>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center text-center max-w-xs gap-3 px-6 py-8 rounded-2xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-sm">
+              <div className="w-11 h-11 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-500">
+                {loading ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <Box className="w-5 h-5" />
+                )}
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold">
+                  {loading ? "Capturing UI Hierarchy…" : "Layout Inspector"}
+                </h3>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  {error
+                    ? error
+                    : "Capture a live screenshot and full Android View hierarchy. Click to inspect or Shift+Click to cycle overlapping layers."}
+                </p>
+              </div>
+              {!loading && serial && (
+                <button
+                  type="button"
+                  onClick={() => void handleCapture()}
+                  className="h-8 px-4 rounded-lg text-xs font-medium bg-indigo-500 hover:bg-indigo-600 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Capture Hierarchy</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Shift+Click Hint Pill */}
+          {capture && (
+            <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-white/85 dark:bg-[#111114]/85 backdrop-blur border border-zinc-200 dark:border-zinc-800 text-[10px] text-zinc-500 pointer-events-none">
+              Click: select · Shift+Click: cycle layers
+            </div>
+          )}
+        </div>
+
+        {/* Wide Mode: Side-by-Side Tree + Attribute Inspector */}
+        {isWide ? (
+          <>
+            <div className="flex-1 min-w-[220px] border-r border-zinc-200 dark:border-zinc-800 min-h-0">
+              {renderTreePane()}
+            </div>
+            <div className="w-[310px] shrink-0 min-h-0">
+              {renderAttributesPane()}
+            </div>
+          </>
+        ) : (
+          /* Narrow Dock Mode: Tabbed Tree / Attributes */
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="shrink-0 h-8 px-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#111114] flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setNarrowTab("tree")}
+                className={`h-6 px-2.5 rounded text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                  narrowTab === "tree"
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                    : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                }`}
+              >
+                <Layers className="w-3 h-3" />
+                <span>Hierarchy</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setNarrowTab("attrs")}
+                className={`h-6 px-2.5 rounded text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                  narrowTab === "attrs"
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                    : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                }`}
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                <span>Attributes</span>
+                {selectedNode && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" />
+                )}
+              </button>
+            </div>
+            <div className="flex-1 min-h-0">
+              {narrowTab === "tree" ? renderTreePane() : renderAttributesPane()}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Floating Hover Tooltip */}
+      {hoverTooltip && (
+        <div
+          className="fixed z-50 pointer-events-none px-2.5 py-1.5 rounded-lg bg-zinc-900/95 text-white border border-zinc-700 shadow-xl text-[11px] font-mono space-y-0.5 max-w-[260px]"
+          style={{
+            left: Math.min(hoverTooltip.clientX + 14, window.innerWidth - 270),
+            top: Math.max(8, hoverTooltip.clientY - 54),
+          }}
+        >
+          <div className="font-semibold text-cyan-300 truncate">
+            {hoverTooltip.node.shortClass}
+          </div>
+          {hoverTooltip.node.resourceId && (
+            <div className="text-[10px] text-purple-300 truncate">
+              {shortResourceId(hoverTooltip.node.resourceId)}
+            </div>
+          )}
+          <div className="text-[10px] text-zinc-400">
+            {hoverTooltip.node.bounds.width}×{hoverTooltip.node.bounds.height} @{" "}
+            {hoverTooltip.node.bounds.left},{hoverTooltip.node.bounds.top}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
