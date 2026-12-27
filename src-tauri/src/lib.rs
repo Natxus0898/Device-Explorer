@@ -74,6 +74,8 @@ pub fn run() {
             commands::send_key_event,
             commands::launch_scrcpy,
             commands::capture_layout_hierarchy,
+            commands::list_active_windows,
+            commands::capture_app_view_hierarchy,
             commands::export_text_file,
         ])
         .run(tauri::generate_context!())

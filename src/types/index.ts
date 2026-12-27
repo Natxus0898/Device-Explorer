@@ -267,7 +267,17 @@ export interface LayoutNode {
   password: boolean;
   depth: number;
   xpath: string;
+  viewHash?: string;
+  visibility?: "VISIBLE" | "INVISIBLE" | "GONE" | "";
+  viewFlags?: string;
   children: LayoutNode[];
+}
+
+export interface ActiveAppWindow {
+  packageName: string;
+  activityName: string;
+  pid: string;
+  isTop: boolean;
 }
 
 export interface LayoutCaptureResponse {
@@ -277,6 +287,7 @@ export interface LayoutCaptureResponse {
   density: number;
   activeActivity: string;
   activePackage: string;
+  source?: "uiautomator" | "dumpsys";
   nodeCount: number;
   root: LayoutNode;
   rawXml: string;

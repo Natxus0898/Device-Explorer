@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActiveAppWindow,
   AppSettings,
   BookmarkData,
   ConflictItem,
@@ -318,9 +319,18 @@ export const api = {
   launchScrcpy: (serial: string) =>
     invoke<boolean>("launch_scrcpy", { serial }),
 
-  // Layout Inspector
+  // Layout Inspector & DDMS Hierarchy Viewer
   captureLayoutHierarchy: (serial: string) =>
     invoke<LayoutCaptureResponse>("capture_layout_hierarchy", { serial }),
+
+  listActiveWindows: (serial: string) =>
+    invoke<ActiveAppWindow[]>("list_active_windows", { serial }),
+
+  captureAppViewHierarchy: (serial: string, packageName: string) =>
+    invoke<LayoutCaptureResponse>("capture_app_view_hierarchy", {
+      serial,
+      packageName,
+    }),
 
   exportTextFile: (content: string, localPath: string) =>
     invoke<void>("export_text_file", { content, localPath }),

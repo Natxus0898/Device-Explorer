@@ -336,7 +336,22 @@ pub struct LayoutNode {
     pub password: bool,
     pub depth: u32,
     pub xpath: String,
+    #[serde(default)]
+    pub view_hash: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub view_flags: String,
     pub children: Vec<LayoutNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAppWindow {
+    pub package_name: String,
+    pub activity_name: String,
+    pub pid: String,
+    pub is_top: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +363,8 @@ pub struct LayoutCaptureResponse {
     pub density: u32,
     pub active_activity: String,
     pub active_package: String,
+    #[serde(default)]
+    pub source: String,
     pub node_count: u32,
     pub root: LayoutNode,
     pub raw_xml: String,

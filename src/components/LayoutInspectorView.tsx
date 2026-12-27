@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
+  AppWindow,
   Box,
   Check,
   ChevronDown,
@@ -11,10 +12,13 @@ import {
   Download,
   Eye,
   FileJson,
+  GitFork,
   Layers,
+  LayoutPanelLeft,
   Loader2,
   Maximize2,
   MousePointerClick,
+  PanelLeft,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -25,7 +29,8 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useExplorerStore } from "../store/useExplorerStore";
-import type { LayoutCaptureResponse, LayoutNode } from "../types";
+import type { ActiveAppWindow, LayoutCaptureResponse, LayoutNode } from "../types";
+import { DdmsTreeCanvas } from "./DdmsTreeCanvas";
 
 export interface LayoutInspectorViewProps {
   serial?: string;
@@ -86,7 +91,8 @@ function matchesQuery(n: LayoutNode, q: string): boolean {
     n.shortClass.toLowerCase().includes(q) ||
     n.resourceId.toLowerCase().includes(q) ||
     n.text.toLowerCase().includes(q) ||
-    n.contentDesc.toLowerCase().includes(q)
+    n.contentDesc.toLowerCase().includes(q) ||
+    (n.viewHash ? n.viewHash.toLowerCase().includes(q) : false)
   );
 }
 
@@ -182,6 +188,14 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [hierarchyMode, setHierarchyMode] = useState<"tree" | "sequential">("tree");
 
+  // Source & Workspace View Mode
+  const [captureSource, setCaptureSource] = useState<"ddms" | "uiautomator">("ddms");
+  const [workspaceMode, setWorkspaceMode] = useState<"ddms_graph" | "screen_outline">("ddms_graph");
+  const [activeWindows, setActiveWindows] = useState<ActiveAppWindow[]>([]);
+  const [windowsLoading, setWindowsLoading] = useState(false);
+  const [selectedPackage, setSelectedPackage] = useState<string>("top");
+  const [showScreenPreview, setShowScreenPreview] = useState(true);
+
   // View toggles
   const [showAllBounds, setShowAllBounds] = useState(true);
   const [clickableOnly, setClickableOnly] = useState(false);
@@ -256,6 +270,29 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     [expandAncestors]
   );
 
+  const refreshActiveWindows = useCallback(async () => {
+    if (!serial) return;
+    setWindowsLoading(true);
+    try {
+      const wins = await api.listActiveWindows(serial);
+      setActiveWindows(wins);
+    } catch (err) {
+      addToast("error", `Failed to list active windows: ${String(err)}`);
+    } finally {
+      setWindowsLoading(false);
+    }
+  }, [addToast, serial]);
+
+  useEffect(() => {
+    if (!serial) {
+      setActiveWindows([]);
+      return;
+    }
+    if (captureSource === "ddms") {
+      void refreshActiveWindows();
+    }
+  }, [serial, captureSource, refreshActiveWindows]);
+
   const handleCapture = useCallback(async () => {
     if (!serial) {
       addToast("error", "No connected device available");
@@ -264,7 +301,10 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.captureLayoutHierarchy(serial);
+      const res =
+        captureSource === "ddms"
+          ? await api.captureAppViewHierarchy(serial, selectedPackage || "top")
+          : await api.captureLayoutHierarchy(serial);
       layoutCaptureCache.set(serial, res);
       setCapture(res);
       setSelectedId(res.root.id);
@@ -287,7 +327,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [addToast, serial]);
+  }, [addToast, serial, captureSource, selectedPackage]);
 
   // Search matching & visible tree rows
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -760,6 +800,15 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
 
     const propsList: Array<{ label: string; value: string; mono?: boolean }> = [
       { label: "Class", value: selectedNode.className, mono: true },
+      ...(selectedNode.viewHash
+        ? [{ label: "View Hash", value: `@${selectedNode.viewHash}`, mono: true }]
+        : []),
+      ...(selectedNode.visibility
+        ? [{ label: "Visibility", value: selectedNode.visibility, mono: true }]
+        : []),
+      ...(selectedNode.viewFlags
+        ? [{ label: "View Flags", value: selectedNode.viewFlags, mono: true }]
+        : []),
       { label: "Resource ID", value: selectedNode.resourceId || "—", mono: true },
       { label: "Package", value: selectedNode.packageName || "—", mono: true },
       { label: "Text", value: selectedNode.text || "—" },
@@ -902,8 +951,8 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
     >
       {/* Top Toolbar */}
       <div className="shrink-0 px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Capture + Active Activity Pill */}
-        <div className="flex items-center gap-2 min-w-0">
+        {/* Left: Capture + Source Selector + App Dropdown */}
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
           <button
             type="button"
             disabled={!serial || loading}
@@ -932,91 +981,217 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
             </select>
           )}
 
-          {capture && (
-            <div
-              className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[11px] min-w-0 max-w-[240px]"
-              title={`${capture.activePackage} / ${capture.activeActivity}`}
+          {/* Source Selector: DDMS App Tree vs Screen (UIAutomator) */}
+          <div
+            className="inline-flex rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800 shrink-0"
+            title="Hierarchy capture engine"
+          >
+            <button
+              type="button"
+              onClick={() => setCaptureSource("ddms")}
+              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                captureSource === "ddms"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+              title="Fast app-specific DDMS View Hierarchy (dumpsys activity)"
             >
-              <Smartphone className="w-3 h-3 text-indigo-500 shrink-0" />
-              <span className="font-mono truncate text-zinc-700 dark:text-zinc-200">
-                {capture.activePackage || "unknown"}
-              </span>
+              <AppWindow className="w-3 h-3" />
+              <span>DDMS App Tree</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCaptureSource("uiautomator")}
+              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                captureSource === "uiautomator"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+              title="Full-screen accessibility hierarchy (uiautomator dump)"
+            >
+              <Smartphone className="w-3 h-3" />
+              <span>Screen (UIAutomator)</span>
+            </button>
+          </div>
+
+          {/* App / Window Dropdown when DDMS App Tree is active */}
+          {captureSource === "ddms" && (
+            <div className="flex items-center gap-1 min-w-0">
+              <select
+                value={selectedPackage}
+                onChange={(e) => setSelectedPackage(e.target.value)}
+                disabled={!serial}
+                className="h-7 px-2 rounded-md text-[11px] font-mono bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[210px]"
+                title="Target application / activity window for DDMS hierarchy dump"
+              >
+                <option value="top">Top Activity (Foreground)</option>
+                {activeWindows.map((w) => (
+                  <option
+                    key={`${w.packageName}:${w.activityName}:${w.pid}`}
+                    value={w.packageName}
+                  >
+                    {w.isTop ? "★ " : ""}
+                    {w.packageName}
+                    {w.activityName ? ` (${w.activityName.split(".").pop()})` : ""}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!serial || windowsLoading}
+                onClick={() => void refreshActiveWindows()}
+                className="h-7 w-7 rounded-md bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+                title="Refresh active app windows"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${windowsLoading ? "animate-spin" : ""}`}
+                />
+              </button>
             </div>
           )}
 
           {capture && (
-            <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0">
+            <span
+              className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0"
+              title={`${capture.activePackage} / ${capture.activeActivity}`}
+            >
               {capture.nodeCount} nodes · {capture.elapsedMs}ms
             </span>
           )}
         </div>
 
-        {/* Center: View Toggles + Zoom */}
-        <div className="flex items-center gap-1 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setShowAllBounds((v) => !v)}
-            className={toggleBtnCls(showAllBounds)}
-            title="Toggle all node bounds overlay"
-          >
-            <Eye className="w-3 h-3" />
-            <span className="hidden sm:inline">All Bounds</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setClickableOnly((v) => !v)}
-            className={toggleBtnCls(clickableOnly)}
-            title="Filter overlay & picking to clickable nodes"
-          >
-            <MousePointerClick className="w-3 h-3" />
-            <span className="hidden sm:inline">Clickable</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setLayers3D((v) => !v)}
-            className={toggleBtnCls(layers3D)}
-            title="Toggle subtle 3D layer depth perspective"
-          >
-            <Layers className="w-3 h-3" />
-            <span className="hidden sm:inline">3D Layers</span>
-          </button>
-
-          <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
-
-          <div className="flex items-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-[#18181b] overflow-hidden">
+        {/* Center: Workspace Mode Switcher + Context Controls */}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {/* Workspace View Mode Switcher */}
+          <div className="inline-flex rounded-md bg-zinc-100 dark:bg-[#18181b] p-0.5 border border-zinc-200 dark:border-zinc-800">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
-              className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-              title="Zoom out"
+              onClick={() => setWorkspaceMode("ddms_graph")}
+              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                workspaceMode === "ddms_graph"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+              title="Classic DDMS left-to-right visual tree graph"
             >
-              <ZoomOut className="w-3 h-3" />
+              <GitFork className="w-3 h-3 rotate-90" />
+              <span>DDMS Tree Graph</span>
             </button>
             <button
               type="button"
-              onClick={() => setZoom(1)}
-              className="h-7 px-1.5 text-[10px] font-mono text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-              title="Reset to Fit (100%)"
+              onClick={() => setWorkspaceMode("screen_outline")}
+              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                workspaceMode === "screen_outline"
+                  ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                  : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              }`}
+              title="Interactive 3-pane Screen + Tree/Sequential Outline"
             >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
-              className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-              title="Zoom in"
-            >
-              <ZoomIn className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setZoom(1)}
-              className="h-7 px-1.5 border-l border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-              title="Fit to view"
-            >
-              <Maximize2 className="w-3 h-3" />
+              <LayoutPanelLeft className="w-3 h-3" />
+              <span>Screen + Outline</span>
             </button>
           </div>
+
+          {workspaceMode === "ddms_graph" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowScreenPreview((v) => !v)}
+                className={toggleBtnCls(showScreenPreview)}
+                title="Toggle compact screen preview side strip"
+              >
+                <PanelLeft className="w-3 h-3" />
+                <span className="hidden sm:inline">Screen Preview</span>
+              </button>
+              <div className="relative w-[170px] sm:w-[200px]">
+                <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter tree nodes…"
+                  className="w-full h-7 pl-6 pr-6 rounded-md text-[11px] bg-zinc-50 dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    title="Clear search"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowAllBounds((v) => !v)}
+                className={toggleBtnCls(showAllBounds)}
+                title="Toggle all node bounds overlay"
+              >
+                <Eye className="w-3 h-3" />
+                <span className="hidden sm:inline">All Bounds</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setClickableOnly((v) => !v)}
+                className={toggleBtnCls(clickableOnly)}
+                title="Filter overlay & picking to clickable nodes"
+              >
+                <MousePointerClick className="w-3 h-3" />
+                <span className="hidden sm:inline">Clickable</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayers3D((v) => !v)}
+                className={toggleBtnCls(layers3D)}
+                title="Toggle subtle 3D layer depth perspective"
+              >
+                <Layers className="w-3 h-3" />
+                <span className="hidden sm:inline">3D Layers</span>
+              </button>
+
+              <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
+
+              <div className="flex items-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-[#18181b] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
+                  className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Zoom out"
+                >
+                  <ZoomOut className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(1)}
+                  className="h-7 px-1.5 text-[10px] font-mono text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Reset to Fit (100%)"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
+                  className="h-7 px-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Zoom in"
+                >
+                  <ZoomIn className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(1)}
+                  className="h-7 px-1.5 border-l border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Fit to view"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Right: Export XML / JSON */}
@@ -1044,7 +1219,135 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
         </div>
       </div>
 
-      {/* Workspace: 3-Pane Wide or Stacked/Tabbed Narrow */}
+      {/* Workspace: DDMS Tree Graph OR 3-Pane Screen + Outline */}
+      {workspaceMode === "ddms_graph" ? (
+        <div
+          className={`flex-1 min-h-0 flex overflow-hidden ${
+            isWide ? "flex-row" : "flex-col"
+          }`}
+        >
+          {/* Optional Compact Screen Preview Side Strip */}
+          {showScreenPreview && capture && (
+            <div
+              className={`relative flex flex-col items-center justify-center overflow-auto bg-zinc-100/70 dark:bg-[#09090b] p-2.5 ${
+                isWide
+                  ? "w-[220px] shrink-0 border-r border-zinc-200 dark:border-zinc-800"
+                  : "h-[30%] shrink-0 border-b border-zinc-200 dark:border-zinc-800"
+              }`}
+            >
+              <div className="relative inline-block">
+                <img
+                  src={`data:image/png;base64,${capture.screenshotBase64}`}
+                  alt="Compact device screen preview"
+                  draggable={false}
+                  className="block max-w-full w-auto h-auto rounded-md shadow-md border border-zinc-300 dark:border-zinc-800 bg-black"
+                  style={{
+                    maxHeight: isWide ? "calc(100vh - 190px)" : "24vh",
+                  }}
+                />
+                <svg
+                  viewBox={`0 0 ${capture.screenWidth} ${capture.screenHeight}`}
+                  preserveAspectRatio="none"
+                  onMouseMove={handleSvgMouseMove}
+                  onMouseLeave={handleSvgMouseLeave}
+                  onClick={handleSvgClick}
+                  className="absolute inset-0 w-full h-full rounded-md cursor-crosshair"
+                >
+                  {hoveredNode && hoveredNode.id !== selectedId && (
+                    <rect
+                      x={hoveredNode.bounds.left}
+                      y={hoveredNode.bounds.top}
+                      width={hoveredNode.bounds.width}
+                      height={hoveredNode.bounds.height}
+                      fill="rgba(6, 182, 212, 0.14)"
+                      stroke="#06b6d4"
+                      strokeWidth={2}
+                      strokeDasharray="6 4"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+                  {selectedNode && (
+                    <rect
+                      x={selectedNode.bounds.left}
+                      y={selectedNode.bounds.top}
+                      width={selectedNode.bounds.width}
+                      height={selectedNode.bounds.height}
+                      fill="rgba(99, 102, 241, 0.22)"
+                      stroke="#6366f1"
+                      strokeWidth={2.5}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+                </svg>
+              </div>
+              <div className="mt-1.5 text-[9.5px] font-mono text-zinc-500 truncate max-w-full">
+                {capture.activePackage || "Screen Preview"}
+              </div>
+            </div>
+          )}
+
+          {/* Main Center Canvas: DDMS Tree Graph */}
+          <div className="flex-1 min-w-0 min-h-0 relative">
+            {capture ? (
+              <DdmsTreeCanvas
+                root={capture.root}
+                selectedId={selectedId}
+                hoveredId={hoveredId}
+                expandedIds={expandedIds}
+                searchQuery={searchQuery}
+                onSelect={selectNodeAndReveal}
+                onHover={setHoveredId}
+                onToggleExpand={toggleExpand}
+                onExpandAll={expandAll}
+                onCollapseAll={collapseAll}
+              />
+            ) : (
+              <div className="h-full w-full flex items-center justify-center bg-zinc-100/70 dark:bg-[#09090b] p-4">
+                <div className="flex flex-col items-center justify-center text-center max-w-sm gap-3 px-6 py-8 rounded-2xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-sm">
+                  <div className="w-11 h-11 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-500">
+                    {loading ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <GitFork className="w-5 h-5 rotate-90" />
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold">
+                      {loading ? "Capturing View Hierarchy…" : "DDMS Hierarchy Viewer"}
+                    </h3>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                      {error
+                        ? error
+                        : "Capture the live Android View tree as an interactive left-to-right DDMS node graph with pan, zoom, and minimap."}
+                    </p>
+                  </div>
+                  {!loading && serial && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCapture()}
+                      className="h-8 px-4 rounded-lg text-xs font-medium bg-indigo-500 hover:bg-indigo-600 text-white flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Capture Hierarchy</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right Pane: Attributes Inspector */}
+          <div
+            className={
+              isWide
+                ? "w-[310px] shrink-0 min-h-0 border-l border-zinc-200 dark:border-zinc-800"
+                : "h-[36%] shrink-0 min-h-0 border-t border-zinc-200 dark:border-zinc-800"
+            }
+          >
+            {renderAttributesPane()}
+          </div>
+        </div>
+      ) : (
       <div
         className={`flex-1 min-h-0 flex overflow-hidden ${
           isWide ? "flex-row" : "flex-col"
@@ -1281,6 +1584,7 @@ export const LayoutInspectorView: React.FC<LayoutInspectorViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Floating Hover Tooltip */}
       {hoverTooltip && (

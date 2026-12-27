@@ -5,9 +5,9 @@ use base64::Engine as _;
 
 use crate::adb::mirror::parse_display_info;
 use crate::adb::protocol::run_exec_bytes;
-use crate::adb::shell::run_shell;
+use crate::adb::shell::{run_shell, shell_escape};
 use crate::error::{AppError, AppResult};
-use crate::models::{LayoutBounds, LayoutCaptureResponse, LayoutNode};
+use crate::models::{ActiveAppWindow, LayoutBounds, LayoutCaptureResponse, LayoutNode};
 
 pub async fn capture_layout_hierarchy(serial: &str) -> AppResult<LayoutCaptureResponse> {
     let started = Instant::now();
@@ -58,6 +58,7 @@ pub async fn capture_layout_hierarchy(serial: &str) -> AppResult<LayoutCaptureRe
         density: display.density,
         active_activity,
         active_package,
+        source: "uiautomator".to_string(),
         node_count,
         root,
         raw_xml,
@@ -354,6 +355,9 @@ pub fn parse_uiautomator_xml(xml: &str) -> AppResult<(LayoutNode, u32)> {
             password: false,
             depth: 0,
             xpath: "/hierarchy".to_string(),
+            view_hash: String::new(),
+            visibility: "VISIBLE".to_string(),
+            view_flags: String::new(),
             children,
         };
         Ok((root, total_count))
@@ -450,6 +454,9 @@ fn build_layout_node(
         password: get_bool("password"),
         depth,
         xpath,
+        view_hash: String::new(),
+        visibility: "VISIBLE".to_string(),
+        view_flags: String::new(),
         children,
     }
 }
@@ -571,6 +578,511 @@ fn parse_xml_attributes(input: &str) -> HashMap<String, String> {
     attrs
 }
 
+/// List active Android application Activities / Windows for DDMS app-specific inspection.
+pub async fn list_active_windows(serial: &str) -> AppResult<Vec<ActiveAppWindow>> {
+    let raw = run_shell(
+        serial,
+        "dumpsys activity activities 2>/dev/null | grep -E 'ACTIVITY |mResumedActivity|topResumedActivity|Hist #'",
+        false,
+    )
+    .await?;
+    Ok(parse_active_windows(&raw))
+}
+
+pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
+    let (top_pkg, top_act) = parse_active_component(raw);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut windows: Vec<ActiveAppWindow> = Vec::new();
+
+    if !top_pkg.is_empty() {
+        seen.insert(top_pkg.clone());
+        windows.push(ActiveAppWindow {
+            package_name: top_pkg.clone(),
+            activity_name: top_act.clone(),
+            pid: String::new(),
+            is_top: true,
+        });
+    }
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let mut pid = String::new();
+        for tok in trimmed.split_whitespace() {
+            if let Some(p) = tok.strip_prefix("pid=") {
+                pid = p.trim_end_matches(|c: char| !c.is_ascii_digit()).to_string();
+            }
+        }
+        for tok in trimmed.split(|c: char| c.is_whitespace() || c == '{' || c == '}') {
+            if let Some((pkg, act)) = tok.split_once('/') {
+                if pkg.contains('.')
+                    && !act.is_empty()
+                    && !pkg.contains('=')
+                    && !pkg.contains(':')
+                    && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                {
+                    let full_act = if act.starts_with('.') {
+                        format!("{}{}", pkg, act)
+                    } else {
+                        act.to_string()
+                    };
+                    if seen.insert(pkg.to_string()) {
+                        windows.push(ActiveAppWindow {
+                            package_name: pkg.to_string(),
+                            activity_name: full_act,
+                            pid: pid.clone(),
+                            is_top: false,
+                        });
+                    } else if !pid.is_empty() {
+                        if let Some(existing) = windows.iter_mut().find(|w| w.package_name == pkg && w.pid.is_empty()) {
+                            existing.pid = pid.clone();
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    windows
+}
+
+/// Capture the real DDMS Application View Hierarchy via `dumpsys activity top` or `dumpsys activity <package>`.
+pub async fn capture_app_view_hierarchy(
+    serial: &str,
+    package_name: &str,
+) -> AppResult<LayoutCaptureResponse> {
+    let started = Instant::now();
+    let target_pkg = package_name.trim();
+    let dump_cmd = if target_pkg.is_empty() || target_pkg == "top" {
+        "dumpsys activity top 2>/dev/null".to_string()
+    } else {
+        format!("dumpsys activity {} 2>/dev/null", shell_escape(target_pkg))
+    };
+
+    let (png_res, dump_res, meta_res) = tokio::join!(
+        run_exec_bytes(serial, "screencap -p"),
+        run_shell(serial, &dump_cmd, false),
+        run_shell(serial, "wm size; wm density", false),
+    );
+
+    let png_bytes = png_res.unwrap_or_default();
+    let screenshot_base64 = if png_bytes.is_empty() {
+        String::new()
+    } else {
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    };
+
+    let raw_dump = dump_res?;
+    let meta_raw = meta_res.unwrap_or_default();
+    let display = parse_display_info(&meta_raw);
+
+    let (active_package, active_activity, root, node_count, hierarchy_text) =
+        parse_dumpsys_view_hierarchy(&raw_dump, target_pkg, display.width, display.height)?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    Ok(LayoutCaptureResponse {
+        screenshot_base64,
+        screen_width: display.width,
+        screen_height: display.height,
+        density: display.density,
+        active_activity,
+        active_package,
+        source: "dumpsys".to_string(),
+        node_count,
+        root,
+        raw_xml: hierarchy_text,
+        elapsed_ms,
+    })
+}
+
+struct DumpsysLine {
+    indent: usize,
+    node: LayoutNode,
+    local_left: i32,
+    local_top: i32,
+    local_right: i32,
+    local_bottom: i32,
+    is_root_decor: bool,
+}
+
+pub fn parse_dumpsys_view_hierarchy(
+    raw: &str,
+    fallback_pkg: &str,
+    screen_w: u32,
+    screen_h: u32,
+) -> AppResult<(String, String, LayoutNode, u32, String)> {
+    let clean = raw.replace('\r', "");
+
+    let mut active_pkg = if fallback_pkg != "top" && !fallback_pkg.is_empty() {
+        fallback_pkg.to_string()
+    } else {
+        String::new()
+    };
+    let mut active_act = String::new();
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ACTIVITY ") {
+            if let Some(comp) = rest.split_whitespace().next() {
+                if let Some((pkg, act)) = comp.split_once('/') {
+                    active_pkg = pkg.to_string();
+                    active_act = if act.starts_with('.') {
+                        format!("{}{}", pkg, act)
+                    } else {
+                        act.to_string()
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut in_hierarchy = false;
+    let mut header_indent: usize = 0;
+    let mut raw_lines: Vec<String> = Vec::new();
+    let mut parsed_lines: Vec<DumpsysLine> = Vec::new();
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if !in_hierarchy {
+            if trimmed == "View Hierarchy:" {
+                in_hierarchy = true;
+                header_indent = line.len() - line.trim_start().len();
+                raw_lines.push(line.to_string());
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            if !parsed_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+
+        let indent = line.len() - line.trim_start().len();
+        if indent <= header_indent && !parsed_lines.is_empty() {
+            break;
+        }
+
+        if trimmed.starts_with("Looper ")
+            || trimmed.starts_with("Local ")
+            || trimmed.starts_with("Active Fragments:")
+            || trimmed.starts_with("ACTIVITY ")
+        {
+            break;
+        }
+
+        if let Some(dl) = parse_dumpsys_view_line(trimmed, indent, &active_pkg, screen_w, screen_h) {
+            raw_lines.push(line.to_string());
+            parsed_lines.push(dl);
+        }
+    }
+
+    if parsed_lines.is_empty() {
+        return Err(AppError::Adb(format!(
+            "No View Hierarchy found in dumpsys output for '{}'. Make sure the app has an active visible Activity, or switch source to Screen (UIAutomator).",
+            if active_pkg.is_empty() { "top" } else { &active_pkg }
+        )));
+    }
+
+    let mut nodes: Vec<LayoutNode> = Vec::with_capacity(parsed_lines.len());
+    let mut abs_origins: Vec<(i32, i32)> = Vec::with_capacity(parsed_lines.len());
+    let mut children_idx: Vec<Vec<usize>> = vec![Vec::new(); parsed_lines.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+
+    for (idx, mut dl) in parsed_lines.into_iter().enumerate() {
+        while let Some(&(top_indent, _)) = stack.last() {
+            if dl.indent <= top_indent {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        let (parent_abs_x, parent_abs_y, depth) = if let Some(&(_, parent_idx)) = stack.last() {
+            let (px, py) = abs_origins[parent_idx];
+            children_idx[parent_idx].push(idx);
+            (px, py, nodes[parent_idx].depth + 1)
+        } else {
+            roots.push(idx);
+            (0, 0, 0)
+        };
+
+        let (abs_l, abs_t, abs_r, abs_b) = if dl.is_root_decor {
+            (0, 0, screen_w as i32, screen_h as i32)
+        } else {
+            (
+                parent_abs_x + dl.local_left,
+                parent_abs_y + dl.local_top,
+                parent_abs_x + dl.local_right,
+                parent_abs_y + dl.local_bottom,
+            )
+        };
+
+        dl.node.depth = depth;
+        dl.node.bounds = LayoutBounds {
+            left: abs_l,
+            top: abs_t,
+            right: abs_r,
+            bottom: abs_b,
+            width: (abs_r - abs_l).max(0),
+            height: (abs_b - abs_t).max(0),
+        };
+        abs_origins.push((abs_l, abs_t));
+        nodes.push(dl.node);
+        stack.push((dl.indent, idx));
+    }
+
+    let total_count = nodes.len() as u32;
+    let mut slots: Vec<Option<LayoutNode>> = nodes.into_iter().map(Some).collect();
+
+    fn assemble(
+        idx: usize,
+        id_str: &str,
+        order_in_parent: u32,
+        parent_xpath: &str,
+        children_idx: &[Vec<usize>],
+        slots: &mut [Option<LayoutNode>],
+    ) -> LayoutNode {
+        let mut node = slots[idx].take().unwrap();
+        node.id = id_str.to_string();
+        node.index = order_in_parent;
+        let structural = if parent_xpath.is_empty() {
+            format!("/{}", node.class_name)
+        } else {
+            format!("{}/{}[{}]", parent_xpath, node.class_name, order_in_parent + 1)
+        };
+        node.xpath = if !node.resource_id.is_empty() {
+            format!("//{}[@resource-id=\"{}\"]", node.class_name, node.resource_id)
+        } else {
+            structural.clone()
+        };
+
+        let kids = &children_idx[idx];
+        let mut assembled_kids = Vec::with_capacity(kids.len());
+        for (pos, &child_idx) in kids.iter().enumerate() {
+            let cid = format!("{}.{}", id_str, pos);
+            assembled_kids.push(assemble(
+                child_idx,
+                &cid,
+                pos as u32,
+                &structural,
+                children_idx,
+                slots,
+            ));
+        }
+        node.children = assembled_kids;
+        node
+    }
+
+    let root = if roots.len() == 1 {
+        assemble(roots[0], "0", 0, "", &children_idx, &mut slots)
+    } else {
+        let mut kids = Vec::with_capacity(roots.len());
+        for (pos, &r_idx) in roots.iter().enumerate() {
+            let cid = format!("0.{}", pos);
+            kids.push(assemble(r_idx, &cid, pos as u32, "/hierarchy", &children_idx, &mut slots));
+        }
+        LayoutNode {
+            id: "0".to_string(),
+            index: 0,
+            class_name: "ViewRootImpl".to_string(),
+            short_class: "ViewRootImpl".to_string(),
+            resource_id: String::new(),
+            text: String::new(),
+            content_desc: String::new(),
+            package_name: active_pkg.clone(),
+            bounds: LayoutBounds {
+                left: 0,
+                top: 0,
+                right: screen_w as i32,
+                bottom: screen_h as i32,
+                width: screen_w as i32,
+                height: screen_h as i32,
+            },
+            clickable: false,
+            enabled: true,
+            focusable: false,
+            focused: false,
+            scrollable: false,
+            long_clickable: false,
+            checkable: false,
+            checked: false,
+            selected: false,
+            password: false,
+            depth: 0,
+            xpath: "/ViewRootImpl".to_string(),
+            view_hash: String::new(),
+            visibility: "VISIBLE".to_string(),
+            view_flags: String::new(),
+            children: kids,
+        }
+    };
+
+    Ok((
+        active_pkg,
+        active_act,
+        root,
+        total_count,
+        raw_lines.join("\n"),
+    ))
+}
+
+fn parse_dumpsys_view_line(
+    trimmed: &str,
+    indent: usize,
+    pkg: &str,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<DumpsysLine> {
+    if let Some((cls, rest)) = trimmed.split_once('@') {
+        if !cls.contains(' ') && !trimmed.contains('{') {
+            let (hash, label) = if let Some((h, b)) = rest.split_once('[') {
+                (h.trim(), b.trim_end_matches(']').trim())
+            } else {
+                (rest.trim(), "")
+            };
+            let short = short_class_name(cls);
+            return Some(DumpsysLine {
+                indent,
+                local_left: 0,
+                local_top: 0,
+                local_right: screen_w as i32,
+                local_bottom: screen_h as i32,
+                is_root_decor: true,
+                node: LayoutNode {
+                    id: String::new(),
+                    index: 0,
+                    class_name: cls.to_string(),
+                    short_class: short,
+                    resource_id: String::new(),
+                    text: label.to_string(),
+                    content_desc: String::new(),
+                    package_name: pkg.to_string(),
+                    bounds: LayoutBounds::default(),
+                    clickable: false,
+                    enabled: true,
+                    focusable: false,
+                    focused: false,
+                    scrollable: false,
+                    long_clickable: false,
+                    checkable: false,
+                    checked: false,
+                    selected: false,
+                    password: false,
+                    depth: 0,
+                    xpath: String::new(),
+                    view_hash: hash.to_string(),
+                    visibility: "VISIBLE".to_string(),
+                    view_flags: "V.E......".to_string(),
+                    children: Vec::new(),
+                },
+            });
+        }
+    }
+
+    let (cls, rest_with_brace) = trimmed.split_once('{')?;
+    let inner = rest_with_brace.strip_suffix('}').unwrap_or(rest_with_brace);
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+
+    let view_hash = tokens[0].to_string();
+    let flags1 = *tokens.get(1)?;
+    let flags2 = *tokens.get(2)?;
+    let f1 = flags1.as_bytes();
+    let f2 = flags2.as_bytes();
+
+    let visibility = match f1.first().copied() {
+        Some(b'V') => "VISIBLE",
+        Some(b'I') => "INVISIBLE",
+        Some(b'G') => "GONE",
+        _ => "VISIBLE",
+    }
+    .to_string();
+    let focusable = f1.get(1) == Some(&b'F');
+    let enabled = f1.get(2) == Some(&b'E');
+    let scrollable = f1.get(4) == Some(&b'H') || f1.get(5) == Some(&b'V');
+    let clickable = f1.get(6) == Some(&b'C');
+    let long_clickable = f1.get(7) == Some(&b'L');
+    let focused = f2.contains(&b'F');
+    let selected = f2.contains(&b'S');
+
+    let mut local_left = 0i32;
+    let mut local_top = 0i32;
+    let mut local_right = 0i32;
+    let mut local_bottom = 0i32;
+    let mut bounds_idx = 3usize;
+    for (ti, tok) in tokens.iter().enumerate().skip(3) {
+        if let Some((lt, rb)) = tok.split_once('-') {
+            if let (Some((l, t)), Some((r, b))) = (lt.split_once(','), rb.split_once(',')) {
+                if let (Ok(lv), Ok(tv), Ok(rv), Ok(bv)) = (
+                    l.parse::<i32>(),
+                    t.parse::<i32>(),
+                    r.parse::<i32>(),
+                    b.parse::<i32>(),
+                ) {
+                    local_left = lv;
+                    local_top = tv;
+                    local_right = rv;
+                    local_bottom = bv;
+                    bounds_idx = ti;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut resource_id = String::new();
+    for tok in tokens.iter().skip(bounds_idx + 1) {
+        if tok.contains(":id/") || tok.starts_with("id/") {
+            resource_id = (*tok).to_string();
+            break;
+        }
+    }
+
+    let short = short_class_name(cls);
+    Some(DumpsysLine {
+        indent,
+        local_left,
+        local_top,
+        local_right,
+        local_bottom,
+        is_root_decor: false,
+        node: LayoutNode {
+            id: String::new(),
+            index: 0,
+            class_name: cls.to_string(),
+            short_class: short,
+            resource_id,
+            text: String::new(),
+            content_desc: String::new(),
+            package_name: pkg.to_string(),
+            bounds: LayoutBounds::default(),
+            clickable,
+            enabled,
+            focusable,
+            focused,
+            scrollable,
+            long_clickable,
+            checkable: false,
+            checked: false,
+            selected,
+            password: false,
+            depth: 0,
+            xpath: String::new(),
+            view_hash,
+            visibility,
+            view_flags: format!("{} {}", flags1, flags2),
+            children: Vec::new(),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +1194,58 @@ mod tests {
         assert_eq!(root.children.len(), 2);
         assert_eq!(root.bounds.bottom, 2400);
         assert_eq!(root.bounds.height, 2400);
+    }
+
+    #[test]
+    fn test_parse_dumpsys_view_hierarchy() {
+        let sample = "\
+TASK com.example.app id=42
+  ACTIVITY com.example.app/.MainActivity 9f8e7d6 pid=4321
+    View Hierarchy:
+      DecorView@a1b2c3d[MainActivity]
+        android.widget.LinearLayout{4e5f6a7 V.E...... ........ 0,0-1080,2400}
+          android.view.ViewStub{8b9c0d1 G.E...... ......I. 0,0-0,0 #10201b2 android:id/action_mode_bar_stub}
+          android.widget.FrameLayout{2c3d4e5 V.E...... ........ 0,100-1080,2400 #1020002 android:id/content}
+            android.widget.TextView{1a2b3c4 V.ED..C.. ..F..... 40,60-540,140 #7f0a0456 app:id/title_text}
+    Looper (main, tid 2) {12345}
+";
+        let (pkg, act, root, count, _raw) =
+            parse_dumpsys_view_hierarchy(sample, "top", 1080, 2400).unwrap();
+        assert_eq!(pkg, "com.example.app");
+        assert_eq!(act, "com.example.app.MainActivity");
+        assert_eq!(count, 5);
+        assert_eq!(root.short_class, "DecorView");
+        assert_eq!(root.view_hash, "a1b2c3d");
+        let ll = root.children.first().unwrap();
+        assert_eq!(ll.short_class, "LinearLayout");
+        let stub = ll.children.first().unwrap();
+        assert_eq!(stub.visibility, "GONE");
+        let content = ll.children.get(1).unwrap();
+        assert_eq!(content.resource_id, "android:id/content");
+        let tv = content.children.first().unwrap();
+        assert_eq!(tv.short_class, "TextView");
+        assert_eq!(tv.view_hash, "1a2b3c4");
+        assert!(tv.clickable);
+        assert!(tv.focused);
+        // Absolute bounds accumulate parent's top (100 + 60 = 160)
+        assert_eq!(tv.bounds.left, 40);
+        assert_eq!(tv.bounds.top, 160);
+        assert_eq!(tv.bounds.width, 500);
+        assert_eq!(tv.bounds.height, 80);
+    }
+
+    #[test]
+    fn test_parse_active_windows() {
+        let sample = "\
+  mResumedActivity: ActivityRecord{abc u0 com.android.settings/.Settings t1}
+  ACTIVITY com.android.settings/.Settings 123 pid=9001
+  ACTIVITY com.sec.android.app.launcher/.Launcher 456 pid=2200
+";
+        let wins = parse_active_windows(sample);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].package_name, "com.android.settings");
+        assert!(wins[0].is_top);
+        assert_eq!(wins[0].pid, "9001");
+        assert_eq!(wins.get(1).unwrap().package_name, "com.sec.android.app.launcher");
     }
 }

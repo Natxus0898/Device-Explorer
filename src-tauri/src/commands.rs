@@ -11,10 +11,10 @@ use walkdir::WalkDir;
 use crate::adb::{apk, devices, devtools, layout, mirror, shell, sync};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo, DeviceInfo,
-    DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse, LayoutCaptureResponse, LintHit,
-    ListDirResponse, PackageDetails, PackageInfo, ScreenshotResponse, ShellCommandResult,
-    UploadPlanItem,
+    ActiveAppWindow, AppSettings, BookmarkData, ConflictAction, ConflictItem, DashboardInfo,
+    DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind, FilePreviewResponse,
+    LayoutCaptureResponse, LintHit, ListDirResponse, PackageDetails, PackageInfo,
+    ScreenshotResponse, ShellCommandResult, UploadPlanItem,
 };
 use crate::storage;
 use crate::tasks::{ProgressReporter, TaskManager};
@@ -1228,6 +1228,23 @@ pub async fn launch_scrcpy(serial: String) -> Result<bool, String> {
 #[tauri::command]
 pub async fn capture_layout_hierarchy(serial: String) -> Result<LayoutCaptureResponse, String> {
     layout::capture_layout_hierarchy(&serial)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_active_windows(serial: String) -> Result<Vec<ActiveAppWindow>, String> {
+    layout::list_active_windows(&serial)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn capture_app_view_hierarchy(
+    serial: String,
+    package_name: String,
+) -> Result<LayoutCaptureResponse, String> {
+    layout::capture_app_view_hierarchy(&serial, &package_name)
         .await
         .map_err(Into::into)
 }
