@@ -23,6 +23,27 @@
   Device Explorer talks directly to the ADB daemon over raw TCP (<code>127.0.0.1:5037</code>) using the binary <code>sync:</code> protocol — delivering Android Studio-grade responsiveness in a lightweight, native Rust + Tauri v2 desktop suite.
 </p>
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Device Explorer 15-Second Demo — File Explorer, Live Mirror & DDMS Layout Inspector" width="100%" />
+</p>
+
+<details>
+  <summary><strong>📸 View 3-Slide Feature Gallery (Workspace • DDMS Tree Inspector • Live Mirror + Command Palette)</strong></summary>
+  <br />
+  <p align="center">
+    <img src="assets/slide-1-workspace.png" alt="Main Workspace + Device Dashboard" width="100%" /><br />
+    <em>Main Workspace — Sub-25ms binary TCP file explorer with live Device Dashboard</em>
+  </p>
+  <p align="center">
+    <img src="assets/slide-2-ddms-layout.png" alt="DDMS Hierarchy Viewer + Layout Inspector" width="100%" /><br />
+    <em>Authentic DDMS Hierarchy Viewer (monitor.bat protocol) — Interactive Tree Graph, Traffic-Light [M][L][D] Profiling & Attributes</em>
+  </p>
+  <p align="center">
+    <img src="assets/slide-3-mirror-palette.png" alt="Live Screen Mirroring + Command Palette" width="100%" /><br />
+    <em>Live Screen Mirroring side-by-side with the Ctrl+K Command Palette</em>
+  </p>
+</details>
+
 ---
 
 ## ⚡ Why Device Explorer Exists
