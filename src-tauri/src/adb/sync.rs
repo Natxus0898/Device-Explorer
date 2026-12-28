@@ -1,15 +1,17 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::adb::protocol::open_sync_stream;
-use crate::adb::shell::delete_items_quiet;
+use crate::adb::protocol::{open_exec_stream, open_sync_stream, read_to_end_graceful};
+use crate::adb::shell::{delete_items_quiet, shell_escape};
 use crate::error::{AppError, AppResult};
 use crate::models::FileEntry;
 
 pub const SYNC_DATA_MAX: usize = 65_536;
+const EXEC_STREAM_CHUNK: usize = 256 * 1024;
+const TAR_BLOCK: usize = 512;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFIFO: u32 = 0o010000;
@@ -371,13 +373,14 @@ pub async fn pull_bytes_sync(
     Ok((out, truncated))
 }
 
-/// Binary `sync:SEND` — streams a local file to a remote device in 64KB chunks.
-/// Removes remote partial file on cancellation or error.
+/// High-speed binary-clean single-file push over `exec:head -c <size> > <path>`.
+/// Immune to the Android 17 / ADB 37.x `sync:SEND` 128 KB `WSAECONNRESET` bug,
+/// streams in 256 KB chunks with zero temp files, and removes partial remote files on error/cancel.
 pub async fn push_file_sync<F>(
     serial: &str,
     local_path: &Path,
     remote_path: &str,
-    mode: u32,
+    _mode: u32,
     cancel_token: &CancellationToken,
     mut progress_cb: F,
 ) -> AppResult<u64>
@@ -386,73 +389,324 @@ where
 {
     let mut file = tokio::fs::File::open(local_path).await?;
     let meta = file.metadata().await?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or_else(current_unix_u32);
+    let file_size = meta.len();
 
-    let mut stream = open_sync_stream(serial).await?;
-    let send_mode = if mode & S_IFMT == 0 {
-        S_IFREG | (mode & 0o7777)
-    } else {
-        mode
-    };
-    let send_spec = format!("{},{}", remote_path, send_mode);
-    send_sync_req(&mut stream, b"SEND", &send_spec).await?;
-
-    let mut buf = vec![0u8; 8 + SYNC_DATA_MAX];
-    buf[0..4].copy_from_slice(b"DATA");
+    let cmd = format!(
+        "head -c {} > {} 2>&1 && echo __DE_OK__",
+        file_size,
+        shell_escape(remote_path)
+    );
+    let raw_stream = open_exec_stream(serial, &cmd).await?;
+    let mut writer = BufWriter::with_capacity(EXEC_STREAM_CHUNK, raw_stream);
+    let mut buf = vec![0u8; EXEC_STREAM_CHUNK];
     let mut total: u64 = 0;
 
     let res: AppResult<u64> = async {
-        loop {
+        while total < file_size {
+            let to_read = ((file_size - total) as usize).min(buf.len());
             let n = tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
-                res = file.read(&mut buf[8..]) => res?,
+                res = file.read(&mut buf[..to_read]) => res?,
             };
             if n == 0 {
-                break;
+                return Err(AppError::Sync(format!(
+                    "Local file '{}' shrank during upload (expected {} bytes, read {})",
+                    local_path.display(),
+                    file_size,
+                    total
+                )));
             }
-            buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-            write_all_cancellable(&mut stream, &buf[..8 + n], cancel_token).await?;
+            write_all_cancellable(&mut writer, &buf[..n], cancel_token).await?;
             total += n as u64;
             progress_cb(n as u64);
         }
 
-        let mut done = [0u8; 8];
-        done[0..4].copy_from_slice(b"DONE");
-        done[4..8].copy_from_slice(&mtime.to_le_bytes());
-        write_all_cancellable(&mut stream, &done, cancel_token).await?;
-        stream.flush().await?;
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = writer.flush() => res?,
+        }
 
-        let mut resp_id = [0u8; 4];
-        read_exact_cancellable(&mut stream, &mut resp_id, cancel_token).await?;
-        match &resp_id {
-            b"OKAY" => {
-                let mut zero = [0u8; 4];
-                let _ = read_exact_cancellable(&mut stream, &mut zero, cancel_token).await;
-                Ok(total)
-            }
-            b"FAIL" => Err(read_sync_fail(&mut stream).await),
-            _ => Err(AppError::Sync(format!(
-                "Unexpected SEND response: {:?}",
-                String::from_utf8_lossy(&resp_id)
-            ))),
+        let mut raw = writer.into_inner();
+        let out_bytes = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = read_to_end_graceful(&mut raw) => res?,
+        };
+        let out_str = String::from_utf8_lossy(&out_bytes);
+        if out_str.contains("__DE_OK__") {
+            Ok(total)
+        } else {
+            let cleaned = out_str.trim();
+            Err(AppError::Sync(if cleaned.is_empty() {
+                format!("Remote write to '{}' did not complete cleanly", remote_path)
+            } else {
+                cleaned.to_string()
+            }))
         }
     }
     .await;
 
-    if res.is_ok() {
-        send_sync_quit(&mut stream).await;
-    } else {
-        drop(stream);
+    if res.is_err() {
         delete_items_quiet(serial, &[remote_path.to_string()], false).await;
     }
 
     res
+}
+
+/// Entry describing a local file to include in a single-stream PAX/USTAR tar upload.
+#[derive(Debug, Clone)]
+pub struct TarUploadFile {
+    pub local_path: PathBuf,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// Progress event emitted while streaming a tar upload.
+pub enum TarProgressEvent<'a> {
+    FileStart(&'a str),
+    Bytes(u64),
+    FileDone,
+}
+
+fn encode_pax_record(key: &str, value: &str) -> Vec<u8> {
+    let body = format!(" {}={}\n", key, value);
+    let mut len = body.len() + 1;
+    loop {
+        let digits = len.to_string().len();
+        if digits + body.len() == len {
+            return format!("{}{}", len, body).into_bytes();
+        }
+        len = digits + body.len();
+    }
+}
+
+fn write_octal_field(dst: &mut [u8], val: u64) {
+    let width = dst.len().saturating_sub(1);
+    let s = format!("{:0width$o}", val, width = width);
+    let bytes = s.as_bytes();
+    let copy_len = bytes.len().min(width);
+    let start = bytes.len().saturating_sub(copy_len);
+    dst[..copy_len].copy_from_slice(&bytes[start..]);
+    dst[width] = 0;
+}
+
+fn build_ustar_header(
+    name_bytes: &[u8],
+    mode: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) -> [u8; TAR_BLOCK] {
+    let mut hdr = [0u8; TAR_BLOCK];
+    let nlen = name_bytes.len().min(100);
+    hdr[..nlen].copy_from_slice(&name_bytes[..nlen]);
+    write_octal_field(&mut hdr[100..108], mode as u64);
+    write_octal_field(&mut hdr[108..116], 0);
+    write_octal_field(&mut hdr[116..124], 0);
+    write_octal_field(&mut hdr[124..136], size.min(0o777_7777_7777));
+    write_octal_field(&mut hdr[136..148], mtime);
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+
+    let chksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+    let chk_str = format!("{:06o}\0 ", chksum);
+    hdr[148..156].copy_from_slice(chk_str.as_bytes());
+    hdr
+}
+
+/// Build the exact PAX (`'x'`, if needed) + USTAR header bytes for a tar entry.
+pub(crate) fn build_tar_entry_headers(
+    rel_path: &str,
+    size: u64,
+    is_dir: bool,
+    mtime: u64,
+) -> Vec<u8> {
+    let normalized = rel_path.trim_start_matches('/');
+    let entry_name = if is_dir && !normalized.ends_with('/') {
+        format!("{}/", normalized)
+    } else {
+        normalized.to_string()
+    };
+
+    let needs_pax = entry_name.len() > 100 || !entry_name.is_ascii() || size > 0o777_7777_7777;
+    let mut out = Vec::with_capacity(if needs_pax { TAR_BLOCK * 3 } else { TAR_BLOCK });
+
+    if needs_pax {
+        let mut pax_data = Vec::new();
+        if entry_name.len() > 100 || !entry_name.is_ascii() {
+            pax_data.extend_from_slice(&encode_pax_record("path", &entry_name));
+        }
+        if size > 0o777_7777_7777 {
+            pax_data.extend_from_slice(&encode_pax_record("size", &size.to_string()));
+        }
+        let pax_hdr = build_ustar_header(
+            b"PaxHeaders/entry",
+            0o644,
+            pax_data.len() as u64,
+            mtime,
+            b'x',
+        );
+        out.extend_from_slice(&pax_hdr);
+        out.extend_from_slice(&pax_data);
+        let rem = pax_data.len() % TAR_BLOCK;
+        if rem != 0 {
+            out.resize(out.len() + (TAR_BLOCK - rem), 0);
+        }
+    }
+
+    let fallback_name: String = entry_name
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .take(100)
+        .collect();
+    let mode = if is_dir { 0o755 } else { 0o644 };
+    let typeflag = if is_dir { b'5' } else { b'0' };
+    let ustar_hdr = build_ustar_header(fallback_name.as_bytes(), mode, size, mtime, typeflag);
+    out.extend_from_slice(&ustar_hdr);
+    out
+}
+
+#[inline]
+fn tar_padded_data_len(size: u64) -> u64 {
+    let rem = size % (TAR_BLOCK as u64);
+    if rem == 0 {
+        size
+    } else {
+        size + (TAR_BLOCK as u64 - rem)
+    }
+}
+
+/// Precompute the exact byte length of the streaming PAX/USTAR tar archive.
+pub(crate) fn compute_tar_stream_size(
+    dirs: &[String],
+    files: &[TarUploadFile],
+    dir_mtime: u64,
+) -> u64 {
+    let mut total: u64 = 0;
+    for dir in dirs {
+        total += build_tar_entry_headers(dir, 0, true, dir_mtime).len() as u64;
+    }
+    for f in files {
+        total += build_tar_entry_headers(&f.rel_path, f.size, false, f.mtime).len() as u64;
+        total += tar_padded_data_len(f.size);
+    }
+    total + (TAR_BLOCK as u64 * 2)
+}
+
+/// Stream an entire directory tree / multi-file batch over ONE binary-clean `exec:` TCP stream:
+/// `head -c <exact_tar_len> | tar -xf - -C <remote_dest_dir> 2>&1 && echo __DE_OK__`.
+/// Zero temp files on PC or device, constant 256 KB RAM, immune to `sync:SEND` 128 KB resets,
+/// and eliminates per-file handshake latency for massive folders.
+pub async fn push_tree_tar_stream<F>(
+    serial: &str,
+    remote_dest_dir: &str,
+    dirs: &[String],
+    files: &[TarUploadFile],
+    use_root: bool,
+    cancel_token: &CancellationToken,
+    mut on_event: F,
+) -> AppResult<u64>
+where
+    F: FnMut(TarProgressEvent<'_>),
+{
+    let dir_mtime = current_unix_u32() as u64;
+    let tar_len = compute_tar_stream_size(dirs, files, dir_mtime);
+    let inner_cmd = format!(
+        "head -c {} | tar -xf - -C {} 2>&1 && echo __DE_OK__",
+        tar_len,
+        shell_escape(remote_dest_dir)
+    );
+    let cmd = if use_root {
+        format!("su -c {}", shell_escape(&inner_cmd))
+    } else {
+        inner_cmd
+    };
+
+    let raw_stream = open_exec_stream(serial, &cmd).await?;
+    let mut writer = BufWriter::with_capacity(EXEC_STREAM_CHUNK, raw_stream);
+    let mut buf = vec![0u8; EXEC_STREAM_CHUNK];
+    let zero_pad = [0u8; TAR_BLOCK];
+    let mut total_file_bytes: u64 = 0;
+
+    for dir in dirs {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let hdr = build_tar_entry_headers(dir, 0, true, dir_mtime);
+        write_all_cancellable(&mut writer, &hdr, cancel_token).await?;
+    }
+
+    for f in files {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        on_event(TarProgressEvent::FileStart(&f.rel_path));
+        let hdr = build_tar_entry_headers(&f.rel_path, f.size, false, f.mtime);
+        write_all_cancellable(&mut writer, &hdr, cancel_token).await?;
+
+        let mut file = tokio::fs::File::open(&f.local_path).await?;
+        let mut sent_for_file: u64 = 0;
+        while sent_for_file < f.size {
+            let to_read = ((f.size - sent_for_file) as usize).min(buf.len());
+            let n = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+                res = file.read(&mut buf[..to_read]) => res?,
+            };
+            if n == 0 {
+                let mut missing = f.size - sent_for_file;
+                while missing > 0 {
+                    let pad = (missing as usize).min(TAR_BLOCK);
+                    write_all_cancellable(&mut writer, &zero_pad[..pad], cancel_token).await?;
+                    missing -= pad as u64;
+                }
+                break;
+            }
+            write_all_cancellable(&mut writer, &buf[..n], cancel_token).await?;
+            sent_for_file += n as u64;
+            total_file_bytes += n as u64;
+            on_event(TarProgressEvent::Bytes(n as u64));
+        }
+
+        let rem = (f.size % (TAR_BLOCK as u64)) as usize;
+        if rem != 0 {
+            let pad = TAR_BLOCK - rem;
+            write_all_cancellable(&mut writer, &zero_pad[..pad], cancel_token).await?;
+        }
+
+        on_event(TarProgressEvent::FileDone);
+    }
+
+    write_all_cancellable(&mut writer, &zero_pad, cancel_token).await?;
+    write_all_cancellable(&mut writer, &zero_pad, cancel_token).await?;
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+        res = writer.flush() => res?,
+    }
+
+    let mut raw = writer.into_inner();
+    let out_bytes = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+        res = read_to_end_graceful(&mut raw) => res?,
+    };
+    let out_str = String::from_utf8_lossy(&out_bytes);
+    if out_str.contains("__DE_OK__") {
+        Ok(total_file_bytes)
+    } else {
+        let cleaned = out_str.trim();
+        Err(AppError::Sync(if cleaned.is_empty() {
+            "Remote tar extraction did not complete cleanly".into()
+        } else {
+            cleaned.to_string()
+        }))
+    }
 }
 
 /// Stream a file directly from `src_serial` to `dst_serial` in memory (zero PC disk writes).
@@ -565,46 +819,30 @@ where
     res
 }
 
-/// Binary `sync:SEND` directly from in-memory bytes (used for inline file editing, zero temp files).
-pub async fn push_bytes_sync(serial: &str, data: &[u8], remote_path: &str, mode: u32) -> AppResult<()> {
-    let mut stream = open_sync_stream(serial).await?;
-    let send_mode = if mode & S_IFMT == 0 {
-        S_IFREG | (mode & 0o7777)
-    } else {
-        mode
-    };
-    let send_spec = format!("{},{}", remote_path, send_mode);
-    send_sync_req(&mut stream, b"SEND", &send_spec).await?;
-
-    let mut buf = vec![0u8; 8 + SYNC_DATA_MAX];
-    buf[0..4].copy_from_slice(b"DATA");
-    for chunk in data.chunks(SYNC_DATA_MAX) {
-        let n = chunk.len();
-        buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-        buf[8..8 + n].copy_from_slice(chunk);
-        stream.write_all(&buf[..8 + n]).await?;
+/// Binary-clean push directly from in-memory bytes over `exec:head -c` (zero temp files).
+pub async fn push_bytes_sync(serial: &str, data: &[u8], remote_path: &str, _mode: u32) -> AppResult<()> {
+    let cmd = format!(
+        "head -c {} > {} 2>&1 && echo __DE_OK__",
+        data.len(),
+        shell_escape(remote_path)
+    );
+    let mut stream = open_exec_stream(serial, &cmd).await?;
+    if !data.is_empty() {
+        stream.write_all(data).await?;
     }
-
-    let mut done = [0u8; 8];
-    done[0..4].copy_from_slice(b"DONE");
-    done[4..8].copy_from_slice(&current_unix_u32().to_le_bytes());
-    stream.write_all(&done).await?;
     stream.flush().await?;
 
-    let mut resp_id = [0u8; 4];
-    stream.read_exact(&mut resp_id).await?;
-    match &resp_id {
-        b"OKAY" => {
-            let mut zero = [0u8; 4];
-            let _ = stream.read_exact(&mut zero).await;
-            send_sync_quit(&mut stream).await;
-            Ok(())
-        }
-        b"FAIL" => Err(read_sync_fail(&mut stream).await),
-        _ => Err(AppError::Sync(format!(
-            "Unexpected SEND response: {:?}",
-            String::from_utf8_lossy(&resp_id)
-        ))),
+    let out_bytes = read_to_end_graceful(&mut stream).await?;
+    let out_str = String::from_utf8_lossy(&out_bytes);
+    if out_str.contains("__DE_OK__") {
+        Ok(())
+    } else {
+        let cleaned = out_str.trim();
+        Err(AppError::Sync(if cleaned.is_empty() {
+            format!("Remote write to '{}' did not complete cleanly", remote_path)
+        } else {
+            cleaned.to_string()
+        }))
     }
 }
 
@@ -634,5 +872,42 @@ mod tests {
         assert_eq!(join_remote_path("/", "sdcard"), "/sdcard");
         assert_eq!(join_remote_path("/sdcard", "DCIM"), "/sdcard/DCIM");
         assert_eq!(join_remote_path("/sdcard/", "DCIM"), "/sdcard/DCIM");
+    }
+
+    #[test]
+    fn test_tar_ustar_and_pax_headers_and_size() {
+        let short_hdr = build_tar_entry_headers("renders/video.mp4", 1024, false, 1_700_000_000);
+        assert_eq!(short_hdr.len(), TAR_BLOCK);
+        assert_eq!(&short_hdr[257..263], b"ustar\0");
+        assert_eq!(short_hdr[156], b'0');
+
+        let long_path = format!("renders/{}/video 日本語.mp4", "a".repeat(110));
+        let pax_hdr = build_tar_entry_headers(&long_path, 500, false, 1_700_000_000);
+        assert!(pax_hdr.len() >= TAR_BLOCK * 3);
+        assert_eq!(pax_hdr.len() % TAR_BLOCK, 0);
+        assert_eq!(pax_hdr[156], b'x');
+
+        let dirs = vec!["renders".to_string()];
+        let files = vec![
+            TarUploadFile {
+                local_path: PathBuf::from("a"),
+                rel_path: "renders/a.bin".to_string(),
+                size: 513,
+                mtime: 1_700_000_000,
+            },
+            TarUploadFile {
+                local_path: PathBuf::from("b"),
+                rel_path: long_path.clone(),
+                size: 500,
+                mtime: 1_700_000_000,
+            },
+        ];
+        let expected = build_tar_entry_headers("renders", 0, true, 1_700_000_000).len() as u64
+            + build_tar_entry_headers("renders/a.bin", 513, false, 1_700_000_000).len() as u64
+            + 1024
+            + build_tar_entry_headers(&long_path, 500, false, 1_700_000_000).len() as u64
+            + 512
+            + 1024;
+        assert_eq!(compute_tar_stream_size(&dirs, &files, 1_700_000_000), expected);
     }
 }

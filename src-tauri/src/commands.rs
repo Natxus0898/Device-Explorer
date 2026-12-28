@@ -333,11 +333,19 @@ async fn upload_items_inner(
     let remote_dest_owned = remote_dest_dir.to_string();
     let cancel_for_scan = cancel_token.clone();
 
-    let (remote_dirs, files_to_push, targets_to_rename) = tokio::task::spawn_blocking(move || {
-        let mut remote_dirs: Vec<String> = Vec::new();
+    let (rel_dirs, tar_files, targets_to_rename) = tokio::task::spawn_blocking(move || {
+        let mut rel_dirs: Vec<String> = Vec::new();
         let mut dir_set: HashSet<String> = HashSet::new();
-        let mut files_to_push: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut tar_files: Vec<sync::TarUploadFile> = Vec::new();
         let mut targets_to_rename: Vec<String> = Vec::new();
+
+        let mtime_secs = |meta: &std::fs::Metadata| -> u64 {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
 
         for local_str in &local_paths_owned {
             if cancel_for_scan.is_cancelled() {
@@ -368,8 +376,8 @@ async fn upload_items_inner(
             }
 
             if local_root.is_dir() {
-                if dir_set.insert(target_root.clone()) {
-                    remote_dirs.push(target_root.clone());
+                if dir_set.insert(root_name.clone()) {
+                    rel_dirs.push(root_name.clone());
                 }
                 for entry in WalkDir::new(local_root).into_iter().filter_map(|e| e.ok()) {
                     if cancel_for_scan.is_cancelled() {
@@ -385,24 +393,39 @@ async fn upload_items_inner(
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
                         .join("/");
-                    let remote_p = sync::join_remote_path(&target_root, &rel_posix);
+                    let rel_from_dest = format!("{}/{}", root_name, rel_posix);
 
                     if entry.file_type().is_dir() {
-                        if dir_set.insert(remote_p.clone()) {
-                            remote_dirs.push(remote_p);
+                        if dir_set.insert(rel_from_dest.clone()) {
+                            rel_dirs.push(rel_from_dest);
                         }
                     } else if entry.file_type().is_file() {
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        files_to_push.push((p.to_path_buf(), remote_p, size));
+                        let (size, mtime) = entry
+                            .metadata()
+                            .map(|m| (m.len(), mtime_secs(&m)))
+                            .unwrap_or((0, 0));
+                        tar_files.push(sync::TarUploadFile {
+                            local_path: p.to_path_buf(),
+                            rel_path: rel_from_dest,
+                            size,
+                            mtime,
+                        });
                     }
                 }
             } else if local_root.is_file() {
-                let size = std::fs::metadata(local_root).map(|m| m.len()).unwrap_or(0);
-                files_to_push.push((local_root.to_path_buf(), target_root, size));
+                let (size, mtime) = std::fs::metadata(local_root)
+                    .map(|m| (m.len(), mtime_secs(&m)))
+                    .unwrap_or((0, 0));
+                tar_files.push(sync::TarUploadFile {
+                    local_path: local_root.to_path_buf(),
+                    rel_path: root_name,
+                    size,
+                    mtime,
+                });
             }
         }
 
-        Ok((remote_dirs, files_to_push, targets_to_rename))
+        Ok((rel_dirs, tar_files, targets_to_rename))
     })
     .await
     .map_err(|e| AppError::Other(format!("Upload scan join error: {}", e)))??;
@@ -423,35 +446,67 @@ async fn upload_items_inner(
         shell::rename_item(serial, old_p, new_p, use_root).await?;
     }
 
-    if !remote_dirs.is_empty() {
-        reporter.current_item = format!("Creating {} folder(s)...", remote_dirs.len());
-        reporter.emit_running(true);
-        shell::create_folders_batched(serial, &remote_dirs, use_root).await?;
+    if rel_dirs.is_empty() && tar_files.is_empty() {
+        return Ok(());
     }
 
-    let total_bytes: u64 = files_to_push.iter().map(|(_, _, s)| *s).sum();
+    let total_bytes: u64 = tar_files.iter().map(|f| f.size).sum();
     reporter.bytes_total = total_bytes;
-    reporter.items_total = files_to_push.len() as u64;
+    reporter.items_total = tar_files.len().max(1) as u64;
     reporter.emit_running(true);
 
-    for (local_file, remote_file, _size) in &files_to_push {
-        if cancel_token.is_cancelled() {
-            return Err(AppError::Cancelled);
-        }
-        reporter.current_item = local_file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| remote_file.clone());
+    if rel_dirs.is_empty() && tar_files.len() == 1 && !use_root {
+        let f = &tar_files[0];
+        let remote_file = sync::join_remote_path(remote_dest_dir, &f.rel_path);
+        reporter.current_item = f.rel_path.clone();
         reporter.emit_running(false);
 
-        sync::push_file_sync(serial, local_file, remote_file, 0o644, cancel_token, |delta| {
-            reporter.bytes_done += delta;
-            reporter.emit_running(false);
-        })
+        sync::push_file_sync(
+            serial,
+            &f.local_path,
+            &remote_file,
+            0o644,
+            cancel_token,
+            |delta| {
+                reporter.bytes_done += delta;
+                reporter.emit_running(false);
+            },
+        )
         .await?;
 
-        reporter.items_done += 1;
-        reporter.emit_running(false);
+        reporter.items_done = 1;
+        reporter.emit_running(true);
+    } else {
+        // Single-stream PAX/USTAR tar pipe over `exec:` — zero per-file round-trips,
+        // zero temp files, immune to Android 17 / ADB 37 `sync:SEND` 128 KB resets.
+        sync::push_tree_tar_stream(
+            serial,
+            remote_dest_dir,
+            &rel_dirs,
+            &tar_files,
+            use_root,
+            cancel_token,
+            |ev| match ev {
+                sync::TarProgressEvent::FileStart(rel_path) => {
+                    reporter.current_item = rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(rel_path)
+                        .to_string();
+                    reporter.emit_running(false);
+                }
+                sync::TarProgressEvent::Bytes(delta) => {
+                    reporter.bytes_done += delta;
+                    reporter.emit_running(false);
+                }
+                sync::TarProgressEvent::FileDone => {
+                    reporter.items_done += 1;
+                    reporter.emit_running(false);
+                }
+            },
+        )
+        .await?;
+        reporter.emit_running(true);
     }
 
     Ok(())
