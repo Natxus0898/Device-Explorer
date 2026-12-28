@@ -503,14 +503,17 @@ export const AboutModal: React.FC = () => {
       <div className="w-full max-w-md rounded-xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-blue-600 flex items-center justify-center shadow-sm shadow-indigo-500/25">
-              <Smartphone className="w-4 h-4 text-white" />
-            </div>
+            <img
+              src="/app-icon.svg"
+              alt="Device Explorer"
+              className="w-8 h-8 rounded-lg shadow-sm select-none"
+              draggable={false}
+            />
             <div>
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 Device Explorer
               </h2>
-              <p className="text-[11px] text-zinc-500">v1.0.0 • Native Rust + Tauri v2</p>
+              <p className="text-[11px] text-zinc-500">v1.3.0 • Native Rust + Tauri v2</p>
             </div>
           </div>
           <button

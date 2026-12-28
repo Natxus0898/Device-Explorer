@@ -241,6 +241,153 @@ pub async fn list_directory_sync(serial: &str, path: &str) -> AppResult<Vec<File
     Ok(entries)
 }
 
+/// Persistent binary `sync:` connection for high-speed multi-file downloads.
+/// Reuses a single TCP + `host:transport` + `sync:` stream across sequential `RECV` requests,
+/// automatically reconnecting if the stream unexpectedly EOFs between files.
+pub struct SyncPullSession {
+    serial: String,
+    stream: Option<BufReader<TcpStream>>,
+    chunk_buf: Vec<u8>,
+}
+
+impl SyncPullSession {
+    pub async fn connect(serial: &str) -> AppResult<Self> {
+        let raw_stream = open_sync_stream(serial).await?;
+        Ok(Self {
+            serial: serial.to_string(),
+            stream: Some(BufReader::with_capacity(128 * 1024, raw_stream)),
+            chunk_buf: vec![0u8; SYNC_DATA_MAX],
+        })
+    }
+
+    async fn ensure_stream(&mut self) -> AppResult<&mut BufReader<TcpStream>> {
+        if self.stream.is_none() {
+            let raw = open_sync_stream(&self.serial).await?;
+            self.stream = Some(BufReader::with_capacity(128 * 1024, raw));
+        }
+        Ok(self.stream.as_mut().unwrap())
+    }
+
+    fn is_transient_disconnect(err: &AppError) -> bool {
+        matches!(
+            err,
+            AppError::Io(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                )
+        )
+    }
+
+    /// Pull one remote file to `local_path` over the persistent `sync:` session.
+    /// Automatically reconnects once if the previous stream closed between files.
+    pub async fn pull_file<F>(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        cancel_token: &CancellationToken,
+        mut progress_cb: F,
+    ) -> AppResult<u64>
+    where
+        F: FnMut(u64),
+    {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        if let Some(parent) = local_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        // Send RECV and read the first 4-byte response packet ID; if the idle stream closed
+        // between files, transparently reconnect once and retry RECV before touching disk.
+        let mut id = [0u8; 4];
+        let mut first_attempt = true;
+        loop {
+            let send_and_peek: AppResult<()> = async {
+                let stream = self.ensure_stream().await?;
+                send_sync_req(stream.get_mut(), b"RECV", remote_path).await?;
+                read_exact_cancellable(stream, &mut id, cancel_token).await?;
+                Ok(())
+            }
+            .await;
+
+            match send_and_peek {
+                Ok(()) => break,
+                Err(e) if first_attempt && Self::is_transient_disconnect(&e) => {
+                    first_attempt = false;
+                    self.stream = None;
+                    continue;
+                }
+                Err(e) => {
+                    self.stream = None;
+                    return Err(e);
+                }
+            }
+        }
+
+        let raw_file = tokio::fs::File::create(local_path).await?;
+        let mut file = BufWriter::with_capacity(256 * 1024, raw_file);
+        let mut len_buf = [0u8; 4];
+        let mut total: u64 = 0;
+
+        let stream = self.stream.as_mut().unwrap();
+        let chunk_buf = &mut self.chunk_buf;
+
+        let res: AppResult<u64> = async {
+            loop {
+                match &id {
+                    b"DATA" => {
+                        read_exact_cancellable(stream, &mut len_buf, cancel_token).await?;
+                        let len = u32::from_le_bytes(len_buf) as usize;
+                        if len > chunk_buf.len() {
+                            chunk_buf.resize(len, 0);
+                        }
+                        read_exact_cancellable(stream, &mut chunk_buf[..len], cancel_token).await?;
+                        write_all_cancellable(&mut file, &chunk_buf[..len], cancel_token).await?;
+                        total += len as u64;
+                        progress_cb(len as u64);
+                    }
+                    b"DONE" => {
+                        let _ = read_exact_cancellable(stream, &mut len_buf, cancel_token).await;
+                        file.flush().await?;
+                        return Ok(total);
+                    }
+                    b"FAIL" => {
+                        return Err(read_sync_fail(stream).await);
+                    }
+                    _ => {
+                        return Err(AppError::Sync(format!(
+                            "Unexpected RECV packet: {:?}",
+                            String::from_utf8_lossy(&id)
+                        )));
+                    }
+                }
+                read_exact_cancellable(stream, &mut id, cancel_token).await?;
+            }
+        }
+        .await;
+
+        if res.is_err() {
+            drop(file);
+            let _ = tokio::fs::remove_file(local_path).await;
+            self.stream = None;
+        }
+
+        res
+    }
+
+    /// Gracefully send `QUIT` and close the persistent `sync:` connection.
+    pub async fn close(mut self) {
+        if let Some(stream) = self.stream.take() {
+            let mut raw = stream.into_inner();
+            send_sync_quit(&mut raw).await;
+        }
+    }
+}
+
 /// Binary `sync:RECV` — streams remote file to a local file in 64KB chunks.
 /// Deletes partial local file on cancellation or error.
 pub async fn pull_file_sync<F>(
@@ -710,35 +857,47 @@ where
 }
 
 /// Stream a file directly from `src_serial` to `dst_serial` in memory (zero PC disk writes).
+/// Reads from `src_serial` via binary `sync:RECV` and writes to `dst_serial` over binary-clean
+/// `exec:` streaming (`head -c <size> > <dst>` when size is known, else `cat > <dst>`), avoiding
+/// the ADB 37.x / Android 17 `sync:SEND` 128 KB `WSAECONNRESET` bug.
 pub async fn stream_file_cross_device<F>(
     src_serial: &str,
     dst_serial: &str,
     src_path: &str,
     dst_path: &str,
-    mode: u32,
+    _mode: u32,
     cancel_token: &CancellationToken,
     mut progress_cb: F,
 ) -> AppResult<u64>
 where
     F: FnMut(u64),
 {
+    let known_size = stat_sync(src_serial, src_path)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, sz, _)| sz);
+
+    let dst_cmd = if let Some(sz) = known_size {
+        format!(
+            "head -c {} > {} 2>&1 && echo __DE_OK__",
+            sz,
+            shell_escape(dst_path)
+        )
+    } else {
+        format!("cat > {} 2>&1", shell_escape(dst_path))
+    };
+
     let mut raw_src_stream = open_sync_stream(src_serial).await?;
     send_sync_req(&mut raw_src_stream, b"RECV", src_path).await?;
     let mut src_stream = BufReader::with_capacity(128 * 1024, raw_src_stream);
 
-    let mut dst_stream = open_sync_stream(dst_serial).await?;
-    let send_mode = if mode & S_IFMT == 0 {
-        S_IFREG | (mode & 0o7777)
-    } else {
-        mode
-    };
-    let send_spec = format!("{},{}", dst_path, send_mode);
-    send_sync_req(&mut dst_stream, b"SEND", &send_spec).await?;
+    let dst_exec_stream = open_exec_stream(dst_serial, &dst_cmd).await?;
+    let mut dst_writer = BufWriter::with_capacity(EXEC_STREAM_CHUNK, dst_exec_stream);
 
     let mut id = [0u8; 4];
     let mut len_buf = [0u8; 4];
-    let mut packet_buf = vec![0u8; 8 + SYNC_DATA_MAX];
-    packet_buf[0..4].copy_from_slice(b"DATA");
+    let mut chunk_buf = vec![0u8; SYNC_DATA_MAX];
     let mut total: u64 = 0;
 
     let res: AppResult<u64> = async {
@@ -748,51 +907,57 @@ where
                 b"DATA" => {
                     read_exact_cancellable(&mut src_stream, &mut len_buf, cancel_token).await?;
                     let len = u32::from_le_bytes(len_buf) as usize;
-                    let mut remaining = len;
-                    while remaining > 0 {
-                        let n = remaining.min(SYNC_DATA_MAX);
-                        read_exact_cancellable(
-                            &mut src_stream,
-                            &mut packet_buf[8..8 + n],
-                            cancel_token,
-                        )
-                        .await?;
-                        packet_buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-                        write_all_cancellable(
-                            &mut dst_stream,
-                            &packet_buf[..8 + n],
-                            cancel_token,
-                        )
-                        .await?;
-                        remaining -= n;
+                    if len > chunk_buf.len() {
+                        chunk_buf.resize(len, 0);
                     }
-
+                    read_exact_cancellable(&mut src_stream, &mut chunk_buf[..len], cancel_token)
+                        .await?;
+                    write_all_cancellable(&mut dst_writer, &chunk_buf[..len], cancel_token).await?;
                     total += len as u64;
                     progress_cb(len as u64);
                 }
                 b"DONE" => {
                     let _ = read_exact_cancellable(&mut src_stream, &mut len_buf, cancel_token).await;
-                    let mut done = [0u8; 8];
-                    done[0..4].copy_from_slice(b"DONE");
-                    done[4..8].copy_from_slice(&current_unix_u32().to_le_bytes());
-                    write_all_cancellable(&mut dst_stream, &done, cancel_token).await?;
-                    dst_stream.flush().await?;
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+                        res = dst_writer.flush() => res?,
+                    }
 
-                    let mut resp_id = [0u8; 4];
-                    read_exact_cancellable(&mut dst_stream, &mut resp_id, cancel_token).await?;
-                    match &resp_id {
-                        b"OKAY" => {
-                            let mut zero = [0u8; 4];
-                            let _ = read_exact_cancellable(&mut dst_stream, &mut zero, cancel_token).await;
+                    let mut raw_dst = dst_writer.into_inner();
+                    if known_size.is_some() {
+                        let out_bytes = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+                            res = read_to_end_graceful(&mut raw_dst) => res?,
+                        };
+                        let out_str = String::from_utf8_lossy(&out_bytes);
+                        if out_str.contains("__DE_OK__") {
                             return Ok(total);
+                        } else {
+                            let cleaned = out_str.trim();
+                            return Err(AppError::Sync(if cleaned.is_empty() {
+                                format!(
+                                    "Cross-device write to '{}' did not complete cleanly",
+                                    dst_path
+                                )
+                            } else {
+                                cleaned.to_string()
+                            }));
                         }
-                        b"FAIL" => return Err(read_sync_fail(&mut dst_stream).await),
-                        _ => {
-                            return Err(AppError::Sync(format!(
-                                "Unexpected cross-device SEND response: {:?}",
-                                String::from_utf8_lossy(&resp_id)
-                            )));
+                    } else {
+                        raw_dst.shutdown().await?;
+                        let out_bytes = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+                            res = read_to_end_graceful(&mut raw_dst) => res?,
+                        };
+                        let out_str = String::from_utf8_lossy(&out_bytes);
+                        let cleaned = out_str.trim();
+                        if !cleaned.is_empty() {
+                            return Err(AppError::Sync(cleaned.to_string()));
                         }
+                        return Ok(total);
                     }
                 }
                 b"FAIL" => return Err(read_sync_fail(&mut src_stream).await),
@@ -810,9 +975,7 @@ where
     if res.is_ok() {
         let mut raw_src = src_stream.into_inner();
         send_sync_quit(&mut raw_src).await;
-        send_sync_quit(&mut dst_stream).await;
     } else {
-        drop(dst_stream);
         delete_items_quiet(dst_serial, &[dst_path.to_string()], false).await;
     }
 

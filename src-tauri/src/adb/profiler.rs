@@ -1,4 +1,4 @@
-use crate::adb::protocol::run_shell_raw;
+use crate::adb::protocol::run_exec_bytes;
 use crate::adb::shell::shell_escape;
 use crate::error::AppResult;
 use crate::models::{GfxInfoSummary, MemInfoSummary, ProcessMetric};
@@ -115,23 +115,25 @@ fn parse_ps_output(raw: &str) -> Vec<ProcessMetric> {
 
 /// List live process CPU/memory metrics on the device.
 pub async fn list_process_metrics(serial: &str) -> AppResult<Vec<ProcessMetric>> {
-    let top_out = run_shell_raw(
+    let top_bytes = run_exec_bytes(
         serial,
         "top -b -n 1 -o PID,USER,%CPU,%MEM,RES,S,ARGS -s 3 2>/dev/null | head -n 80",
     )
     .await
     .unwrap_or_default();
+    let top_out = String::from_utf8_lossy(&top_bytes);
 
     let metrics = parse_top_output(&top_out);
     if !metrics.is_empty() {
         return Ok(metrics);
     }
 
-    let ps_out = run_shell_raw(
+    let ps_bytes = run_exec_bytes(
         serial,
         "ps -A -o PID,USER,RSS,S,NAME 2>/dev/null | head -n 80",
     )
     .await?;
+    let ps_out = String::from_utf8_lossy(&ps_bytes);
     Ok(parse_ps_output(&ps_out))
 }
 
@@ -223,7 +225,8 @@ pub fn parse_meminfo(package_name: &str, raw: &str) -> MemInfoSummary {
 /// Fetch `dumpsys meminfo <package_name>` summary.
 pub async fn get_app_mem_info(serial: &str, package_name: &str) -> AppResult<MemInfoSummary> {
     let cmd = format!("dumpsys meminfo {} 2>/dev/null", shell_escape(package_name));
-    let raw = run_shell_raw(serial, &cmd).await?;
+    let bytes = run_exec_bytes(serial, &cmd).await?;
+    let raw = String::from_utf8_lossy(&bytes);
     Ok(parse_meminfo(package_name, &raw))
 }
 
@@ -293,7 +296,8 @@ pub async fn get_app_gfx_info(
     } else {
         format!("dumpsys gfxinfo {} 2>/dev/null", shell_escape(package_name))
     };
-    let raw = run_shell_raw(serial, &cmd).await?;
+    let bytes = run_exec_bytes(serial, &cmd).await?;
+    let raw = String::from_utf8_lossy(&bytes);
     Ok(parse_gfxinfo(package_name, &raw))
 }
 

@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::adb::mirror;
-use crate::adb::protocol::{open_exec_stream, open_shell_stream, run_shell_raw};
+use crate::adb::protocol::{open_exec_stream, open_shell_stream, run_exec_bytes};
 use crate::adb::shell::shell_escape;
 use crate::adb::sync;
 use crate::error::{AppError, AppResult};
@@ -113,7 +113,7 @@ pub async fn stop_screen_record(
             "pkill -2 -f {} 2>/dev/null || killall -2 screenrecord 2>/dev/null",
             shell_escape(&remote_path)
         );
-        let _ = run_shell_raw(&serial, &kill_cmd).await;
+        let _ = run_exec_bytes(&serial, &kill_cmd).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         drop(_stream);
 
@@ -142,7 +142,7 @@ pub async fn stop_screen_record(
         }
         .await;
 
-        let _ = run_shell_raw(&serial, &format!("rm -f {}", shell_escape(&remote_path))).await;
+        let _ = run_exec_bytes(&serial, &format!("rm -f {}", shell_escape(&remote_path))).await;
 
         match res {
             Ok(()) => reporter.emit_completed(),
@@ -249,29 +249,32 @@ pub async fn capture_bugreport(
 
 /// Pull the latest ANR trace from dropbox (`data_app_anr`), falling back to `/data/anr`.
 pub async fn pull_latest_anr(serial: &str) -> AppResult<String> {
-    let dropbox = run_shell_raw(
+    let dropbox_bytes = run_exec_bytes(
         serial,
         "dumpsys dropbox --print data_app_anr 2>/dev/null | tail -n 350",
     )
     .await
     .unwrap_or_default();
+    let dropbox = String::from_utf8_lossy(&dropbox_bytes);
 
     if !dropbox.trim().is_empty() {
         return Ok(dropbox.replace('\r', ""));
     }
 
-    let latest_file = run_shell_raw(serial, "ls -t /data/anr 2>/dev/null | head -n 1")
+    let latest_bytes = run_exec_bytes(serial, "ls -t /data/anr 2>/dev/null | head -n 1")
         .await
         .unwrap_or_default();
+    let latest_file = String::from_utf8_lossy(&latest_bytes);
     let latest_name = latest_file.trim();
     if !latest_name.is_empty() {
         let full_path = format!("/data/anr/{}", latest_name);
-        let content = run_shell_raw(
+        let content_bytes = run_exec_bytes(
             serial,
             &format!("head -n 350 -- {} 2>/dev/null", shell_escape(&full_path)),
         )
         .await
         .unwrap_or_default();
+        let content = String::from_utf8_lossy(&content_bytes);
         if !content.trim().is_empty() {
             return Ok(format!(
                 "=== {} ===\n{}",

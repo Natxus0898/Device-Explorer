@@ -666,22 +666,27 @@ async fn download_items_inner(
     reporter.items_total = all_files.len() as u64;
     reporter.emit_running(true);
 
-    for (remote_file, rel_path, _) in &all_files {
-        if cancel_token.is_cancelled() {
-            return Err(AppError::Cancelled);
-        }
-        let local_target = local_dest_dir.join(rel_path);
-        reporter.current_item = rel_path.clone();
-        reporter.emit_running(false);
-
-        sync::pull_file_sync(serial, remote_file, &local_target, cancel_token, |delta| {
-            reporter.bytes_done += delta;
+    if !all_files.is_empty() {
+        let mut session = sync::SyncPullSession::connect(serial).await?;
+        for (remote_file, rel_path, _) in &all_files {
+            if cancel_token.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let local_target = local_dest_dir.join(rel_path);
+            reporter.current_item = rel_path.clone();
             reporter.emit_running(false);
-        })
-        .await?;
 
-        reporter.items_done += 1;
-        reporter.emit_running(false);
+            session
+                .pull_file(remote_file, &local_target, cancel_token, |delta| {
+                    reporter.bytes_done += delta;
+                    reporter.emit_running(false);
+                })
+                .await?;
+
+            reporter.items_done += 1;
+            reporter.emit_running(false);
+        }
+        session.close().await;
     }
 
     Ok(())

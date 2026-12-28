@@ -83,9 +83,12 @@ export const TopBar: React.FC = () => {
           className="flex items-center gap-1.5 pr-2 mr-0.5 border-r border-zinc-200 dark:border-zinc-800 hover:opacity-85 transition-opacity cursor-pointer shrink-0"
           title="About Device Explorer — crafted by Natxus0898"
         >
-          <div className="w-5 h-5 rounded-md bg-gradient-to-br from-indigo-500 to-blue-600 flex items-center justify-center shadow-xs shadow-indigo-500/25">
-            <Smartphone className="w-3 h-3 text-white" />
-          </div>
+          <img
+            src="/app-icon.svg"
+            alt="Device Explorer"
+            className="w-5 h-5 rounded-md shadow-xs select-none"
+            draggable={false}
+          />
           <span className="text-[12.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 whitespace-nowrap hidden sm:inline">
             Device Explorer
           </span>

@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use crate::adb::protocol::{
-    host_connect, host_disconnect, open_shell_stream, run_exec_bytes, run_reboot_service,
+    host_connect, host_disconnect, open_exec_stream, run_exec_bytes, run_reboot_service,
     run_tcpip_service,
 };
 use crate::adb::shell::{run_shell, run_shell_checked, shell_escape};
@@ -120,7 +120,7 @@ pub async fn run_logcat_stream(
         _ => "main",
     };
     let cmd = format!("logcat -v threadtime -b {} -T 300", buf_arg);
-    let stream = match open_shell_stream(&serial, &cmd).await {
+    let stream = match open_exec_stream(&serial, &cmd).await {
         Ok(s) => s,
         Err(e) => {
             let _ = app.emit(
@@ -310,10 +310,10 @@ pub async fn package_action(serial: &str, package_name: &str, action: &str) -> A
             pkg
         ),
         "force_stop" => format!("am force-stop {} 2>&1", pkg),
-        "clear_data" => format!("pm clear {} 2>&1", pkg),
-        "uninstall" => format!("pm uninstall {} 2>&1", pkg),
-        "disable" => format!("pm disable-user --user 0 {} 2>&1", pkg),
-        "enable" => format!("pm enable {} 2>&1", pkg),
+        "clear_data" => format!("cmd package clear {} 2>&1", pkg),
+        "uninstall" => format!("cmd package uninstall {} 2>&1", pkg),
+        "disable" => format!("cmd package disable-user --user 0 {} 2>&1", pkg),
+        "enable" => format!("cmd package enable {} 2>&1", pkg),
         other => return Err(AppError::Other(format!("Unknown package action: {}", other))),
     };
     let out = run_shell(serial, &cmd, false).await?;

@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <radialGradient id="bgRadial" cx="28%" cy="18%" r="92%">
+      <stop offset="0%" stop-color="#222845"/>
+      <stop offset="46%" stop-color="#111526"/>
+      <stop offset="100%" stop-color="#070911"/>
+    </radialGradient>
+    <radialGradient id="glowIndigo" cx="30%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.38"/>
+      <stop offset="60%" stop-color="#4F46E5" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="80%" cy="84%" r="52%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimStroke" x1="120" y1="80" x2="904" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="28%" stop-color="#A5B4FC" stop-opacity="0.22"/>
+      <stop offset="68%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="phoneBody" x1="250" y1="190" x2="640" y2="835" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3A4366"/>
+      <stop offset="35%" stop-color="#222842"/>
+      <stop offset="100%" stop-color="#121626"/>
+    </linearGradient>
+    <linearGradient id="phoneRim" x1="255" y1="190" x2="640" y2="835" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0E7FF" stop-opacity="0.65"/>
+      <stop offset="35%" stop-color="#818CF8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.4"/>
+    </linearGradient>
+    <linearGradient id="screenBg" x1="280" y1="220" x2="610" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161C34"/>
+      <stop offset="55%" stop-color="#0C1020"/>
+      <stop offset="100%" stop-color="#080B16"/>
+    </linearGradient>
+    <linearGradient id="boltGrad" x1="360" y1="285" x2="565" y2="690" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="32%" stop-color="#6366F1"/>
+      <stop offset="68%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="boltShine" x1="380" y1="295" x2="500" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="glassCard" x1="470" y1="455" x2="820" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#283152" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#12172A" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="glassBorder" x1="475" y1="460" x2="815" y2="785" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="rowAccent1" x1="510" y1="530" x2="600" y2="530" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="rowAccent2" x1="510" y1="628" x2="600" y2="628" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <clipPath id="squircleClip">
+      <rect x="64" y="64" width="896" height="896" rx="212" ry="212"/>
+    </clipPath>
+    <pattern id="microGrid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#94A3B8" stroke-opacity="0.055" stroke-width="1.2"/>
+    </pattern>
+    <filter id="outerShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="24" stdDeviation="24" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <filter id="phoneShadow" x="-20%" y="-20%" width="145%" height="145%">
+      <feDropShadow dx="0" dy="26" stdDeviation="26" flood-color="#020617" flood-opacity="0.72"/>
+    </filter>
+    <filter id="cardShadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="-6" dy="22" stdDeviation="24" flood-color="#020617" flood-opacity="0.78"/>
+    </filter>
+    <filter id="boltGlow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="20" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#outerShadow)">
+    <rect x="64" y="64" width="896" height="896" rx="212" ry="212" fill="url(#bgRadial)"/>
+  </g>
+  <g clip-path="url(#squircleClip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#microGrid)"/>
+    <rect x="64" y="64" width="896" height="896" fill="url(#glowIndigo)"/>
+    <rect x="64" y="64" width="896" height="896" fill="url(#glowCyan)"/>
+    <ellipse cx="380" cy="110" rx="420" ry="180" fill="#FFFFFF" fill-opacity="0.045"/>
+    <g filter="url(#phoneShadow)">
+      <rect x="236" y="182" width="388" height="660" rx="74" ry="74" fill="url(#phoneBody)" stroke="url(#phoneRim)" stroke-width="5"/>
+      <rect x="264" y="210" width="332" height="604" rx="50" ry="50" fill="url(#screenBg)" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="2"/>
+      <circle cx="430" cy="485" r="148" fill="#6366F1" fill-opacity="0.20"/>
+      <circle cx="465" cy="545" r="115" fill="#22D3EE" fill-opacity="0.14"/>
+      <rect x="376" y="232" width="108" height="22" rx="11" fill="#070A14" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
+      <circle cx="462" cy="243" r="5" fill="#38BDF8" fill-opacity="0.55"/>
+      <rect x="304" y="286" width="86" height="10" rx="5" fill="#818CF8" fill-opacity="0.28"/>
+      <rect x="404" y="286" width="44" height="10" rx="5" fill="#38BDF8" fill-opacity="0.20"/>
+      <g filter="url(#boltGlow)">
+        <path d="M 468 318 L 336 516 C 330 525 336 538 348 538 L 430 538 L 392 694 C 389 706 404 714 413 704 L 548 504 C 554 495 548 482 536 482 L 454 482 L 490 328 C 493 316 477 308 468 318 Z" fill="url(#boltGrad)"/>
+      </g>
+      <path d="M 468 318 L 336 516 C 330 525 336 538 348 538 L 430 538 L 392 694 C 389 706 404 714 413 704 L 548 504 C 554 495 548 482 536 482 L 454 482 L 490 328 C 493 316 477 308 468 318 Z" fill="url(#boltShine)" fill-opacity="0.35" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2.5"/>
+      <rect x="372" y="782" width="116" height="10" rx="5" fill="#E2E8F0" fill-opacity="0.24"/>
+    </g>
+    <g filter="url(#cardShadow)">
+      <rect x="478" y="474" width="342" height="296" rx="44" ry="44" fill="url(#glassCard)" stroke="url(#glassBorder)" stroke-width="4"/>
+      <circle cx="526" cy="520" r="9" fill="#F43F5E" fill-opacity="0.85"/>
+      <circle cx="556" cy="520" r="9" fill="#F59E0B" fill-opacity="0.85"/>
+      <circle cx="586" cy="520" r="9" fill="#10B981" fill-opacity="0.85"/>
+      <rect x="630" y="512" width="144" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.12"/>
+      <line x1="506" y1="556" x2="792" y2="556" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="2"/>
+      <rect x="506" y="580" width="286" height="64" rx="18" fill="#FFFFFF" fill-opacity="0.065" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.5"/>
+      <rect x="524" y="596" width="34" height="32" rx="10" fill="url(#rowAccent1)"/>
+      <rect x="574" y="600" width="128" height="12" rx="6" fill="#F8FAFC" fill-opacity="0.88"/>
+      <rect x="574" y="620" width="76" height="8" rx="4" fill="#94A3B8" fill-opacity="0.55"/>
+      <circle cx="762" cy="612" r="9" fill="#38BDF8" fill-opacity="0.9"/>
+      <rect x="506" y="662" width="286" height="64" rx="18" fill="#FFFFFF" fill-opacity="0.045" stroke="#34D399" stroke-opacity="0.22" stroke-width="1.5"/>
+      <rect x="524" y="678" width="34" height="32" rx="10" fill="url(#rowAccent2)"/>
+      <rect x="574" y="682" width="154" height="12" rx="6" fill="#F8FAFC" fill-opacity="0.78"/>
+      <rect x="574" y="702" width="102" height="8" rx="4" fill="#34D399" fill-opacity="0.72"/>
+      <path d="M 754 694 L 762 702 L 774 686" stroke="#34D399" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+  <rect x="66.5" y="66.5" width="891" height="891" rx="209.5" ry="209.5" stroke="url(#rimStroke)" stroke-width="5"/>
+</svg>

@@ -38,15 +38,18 @@ pub fn parse_reverse_list(raw: &str) -> Vec<TunnelEntry> {
 
 /// List all active forward and reverse ADB port tunnels for `serial` over native TCP `127.0.0.1:5037`.
 pub async fn list_tunnels(serial: &str) -> AppResult<Vec<TunnelEntry>> {
-    let fwd_raw = host_command("host:list-forward").await?;
-    let mut entries = parse_forward_list(serial, &fwd_raw);
+    let fwd_fut = host_command("host:list-forward");
+    let rev_fut = async {
+        let mut stream = open_transport(serial).await?;
+        send_request(&mut stream, "reverse:list-forward").await?;
+        read_hex_prefixed(&mut stream).await
+    };
 
-    if let Ok(mut stream) = open_transport(serial).await {
-        if send_request(&mut stream, "reverse:list-forward").await.is_ok() {
-            if let Ok(rev_raw) = read_hex_prefixed(&mut stream).await {
-                entries.extend(parse_reverse_list(&rev_raw));
-            }
-        }
+    let (fwd_res, rev_res) = tokio::join!(fwd_fut, rev_fut);
+    let fwd_raw = fwd_res?;
+    let mut entries = parse_forward_list(serial, &fwd_raw);
+    if let Ok(rev_raw) = rev_res {
+        entries.extend(parse_reverse_list(&rev_raw));
     }
 
     Ok(entries)

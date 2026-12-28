@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::adb::protocol::{open_shell_stream, run_root_service, run_shell_raw};
+use crate::adb::protocol::{open_exec_stream, run_exec_bytes, run_root_service};
 use crate::adb::sync::join_remote_path;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -38,7 +38,8 @@ pub fn wrap_root(cmd: &str, use_root: bool) -> String {
 
 pub async fn run_shell(serial: &str, cmd: &str, use_root: bool) -> AppResult<String> {
     let full_cmd = wrap_root(cmd, use_root);
-    run_shell_raw(serial, &full_cmd).await
+    let bytes = run_exec_bytes(serial, &full_cmd).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 const RC_MARKER: &str = "__DE_RC__:";
@@ -838,7 +839,7 @@ pub async fn run_device_search_stream(
     };
 
     let full_cmd = wrap_root(&cmd, use_root);
-    let stream = match open_shell_stream(&serial, &full_cmd).await {
+    let stream = match open_exec_stream(&serial, &full_cmd).await {
         Ok(s) => s,
         Err(e) => {
             let _ = app.emit(

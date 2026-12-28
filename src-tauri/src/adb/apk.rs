@@ -1,15 +1,17 @@
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use tauri::AppHandle;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::adb::protocol::configure_no_window;
+use crate::adb::protocol::{open_exec_stream, read_to_end_graceful, run_exec_bytes};
 use crate::adb::shell::create_folder;
 use crate::adb::sync::push_file_sync;
 use crate::error::{AppError, AppResult};
 use crate::tasks::{ProgressReporter, TaskManager};
+
+const APK_STREAM_CHUNK: usize = 256 * 1024;
 
 pub async fn run_install_apk(
     app: AppHandle,
@@ -38,7 +40,11 @@ pub async fn run_install_apk(
     reporter.current_item = file_name.clone();
     reporter.emit_running(true);
 
-    let res = run_adb_install_cmd(&serial, &["install", "-r", &local_path], &cancel_token).await;
+    let res = install_single_apk_stream(&serial, Path::new(&local_path), &cancel_token, |delta| {
+        reporter.bytes_done += delta;
+        reporter.emit_running(false);
+    })
+    .await;
 
     match res {
         Ok(()) => {
@@ -131,25 +137,76 @@ async fn install_xapk_inner(
         .sum();
 
     reporter.bytes_total = apk_total_bytes.saturating_add(obb_total_bytes).max(1);
-    reporter.items_total = 1 + obbs.len() as u64;
-    reporter.current_item = format!("Installing {} APK(s)...", apks.len());
+    reporter.items_total = apks.len() as u64 + obbs.len() as u64;
+    reporter.current_item = format!("Creating install session for {} APK(s)...", apks.len());
     reporter.emit_running(true);
 
-    let mut args: Vec<String> = Vec::with_capacity(apks.len() + 2);
-    if apks.len() > 1 {
-        args.push("install-multiple".into());
-    } else {
-        args.push("install".into());
+    let create_bytes = run_exec_bytes(serial, "cmd package install-create -r 2>&1").await?;
+    let create_out = String::from_utf8_lossy(&create_bytes);
+    let session_id = parse_install_session_id(&create_out)?;
+
+    let session_res: AppResult<()> = async {
+        for (idx, apk_path) in apks.iter().enumerate() {
+            if cancel_token.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let apk_name = apk_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("split_{}.apk", idx));
+            reporter.current_item = format!("Streaming {}...", apk_name);
+            reporter.emit_running(true);
+
+            let apk_size = tokio::fs::metadata(apk_path).await?.len();
+            let write_cmd = format!(
+                "cmd package install-write -S {} {} split_{}.apk - 2>&1",
+                apk_size, session_id, idx
+            );
+            let out = stream_file_to_exec(
+                serial,
+                &write_cmd,
+                apk_path,
+                apk_size,
+                cancel_token,
+                |delta| {
+                    reporter.bytes_done += delta;
+                    reporter.emit_running(false);
+                },
+            )
+            .await?;
+            verify_pm_success(&out, &format!("install-write ({})", apk_name))?;
+
+            reporter.items_done += 1;
+            reporter.emit_running(true);
+        }
+
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        reporter.current_item = "Committing APK install session...".to_string();
+        reporter.emit_running(true);
+        let commit_bytes = run_exec_bytes(
+            serial,
+            &format!("cmd package install-commit {} 2>&1", session_id),
+        )
+        .await?;
+        let commit_out = String::from_utf8_lossy(&commit_bytes);
+        verify_pm_success(&commit_out, "install-commit")?;
+        Ok(())
     }
-    args.push("-r".into());
-    for apk in &apks {
-        args.push(apk.to_string_lossy().into_owned());
+    .await;
+
+    if session_res.is_err() {
+        let _ = run_exec_bytes(
+            serial,
+            &format!("cmd package install-abandon {} 2>&1", session_id),
+        )
+        .await;
+        return session_res;
     }
-    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run_adb_install_cmd(serial, &arg_refs, cancel_token).await?;
 
     reporter.bytes_done = apk_total_bytes;
-    reporter.items_done = 1;
     reporter.emit_running(true);
 
     if !obbs.is_empty() {
@@ -276,65 +333,128 @@ fn extract_xapk_safely(
     Ok((apks, obbs, package_name))
 }
 
-async fn run_adb_install_cmd(
+/// Stream a single `.apk` directly into `cmd package install -r -S <size>` over binary-clean `exec:`.
+async fn install_single_apk_stream<F>(
     serial: &str,
-    args: &[&str],
+    local_path: &Path,
     cancel_token: &CancellationToken,
-) -> AppResult<()> {
-    let mut cmd = Command::new("adb");
-    cmd.arg("-s").arg(serial).args(args);
-    configure_no_window(&mut cmd);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    on_progress: F,
+) -> AppResult<()>
+where
+    F: FnMut(u64),
+{
+    let file_size = tokio::fs::metadata(local_path).await?.len();
+    let cmd = format!("cmd package install -r -S {} 2>&1", file_size);
+    let out = stream_file_to_exec(serial, &cmd, local_path, file_size, cancel_token, on_progress)
+        .await?;
+    verify_pm_success(&out, "APK installation")
+}
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::Adb(format!("Failed to launch `adb install`: {}", e)))?;
+/// Stream `file_size` bytes from `local_path` into an `exec:` command's stdin in 256 KB chunks,
+/// emitting live byte progress, then read and return the command's combined stdout/stderr.
+async fn stream_file_to_exec<F>(
+    serial: &str,
+    cmd: &str,
+    local_path: &Path,
+    file_size: u64,
+    cancel_token: &CancellationToken,
+    mut on_progress: F,
+) -> AppResult<String>
+where
+    F: FnMut(u64),
+{
+    let mut file = tokio::fs::File::open(local_path).await?;
+    let raw_stream = open_exec_stream(serial, cmd).await?;
+    let mut writer = BufWriter::with_capacity(APK_STREAM_CHUNK, raw_stream);
+    let mut buf = vec![0u8; APK_STREAM_CHUNK];
+    let mut total: u64 = 0;
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+    while total < file_size {
+        let to_read = ((file_size - total) as usize).min(buf.len());
+        let n = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = file.read(&mut buf[..to_read]) => res?,
+        };
+        if n == 0 {
+            return Err(AppError::Adb(format!(
+                "APK file '{}' shrank during streaming (expected {} bytes, read {})",
+                local_path.display(),
+                file_size,
+                total
+            )));
         }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut err) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = writer.write_all(&buf[..n]) => res?,
         }
-        buf
-    });
-
-    let status = tokio::select! {
-        _ = cancel_token.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(AppError::Cancelled);
-        }
-        res = child.wait() => {
-            res.map_err(|e| AppError::Adb(format!("Failed waiting for `adb install`: {}", e)))?
-        }
-    };
-
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
-
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
-    if !status.success() || stderr.contains("Failure [") || stdout.contains("Failure [") {
-        let msg = format!("{} {}", stdout.trim(), stderr.trim()).trim().to_string();
-        return Err(AppError::Adb(if msg.is_empty() {
-            "APK installation failed".into()
-        } else {
-            msg
-        }));
+        total += n as u64;
+        on_progress(n as u64);
     }
 
-    Ok(())
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+        res = writer.flush() => res?,
+    }
+
+    let mut raw = writer.into_inner();
+    let out_bytes = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+        res = read_to_end_graceful(&mut raw) => res?,
+    };
+    Ok(String::from_utf8_lossy(&out_bytes).into_owned())
+}
+
+fn verify_pm_success(output: &str, context: &str) -> AppResult<()> {
+    let trimmed = output.trim();
+    if trimmed.contains("Success") && !trimmed.contains("Failure [") {
+        Ok(())
+    } else {
+        Err(AppError::Adb(if trimmed.is_empty() {
+            format!("{} failed (empty device response)", context)
+        } else {
+            trimmed.to_string()
+        }))
+    }
+}
+
+/// Parse the numeric install session ID from `cmd package install-create` output,
+/// e.g. `Success: created install session [12345]`.
+pub(crate) fn parse_install_session_id(output: &str) -> AppResult<u64> {
+    let trimmed = output.trim();
+    if let Some(open) = trimmed.find('[') {
+        if let Some(close_rel) = trimmed[open + 1..].find(']') {
+            let inside = trimmed[open + 1..open + 1 + close_rel].trim();
+            if let Ok(id) = inside.parse::<u64>() {
+                return Ok(id);
+            }
+        }
+    }
+    Err(AppError::Adb(if trimmed.is_empty() {
+        "Failed to create APK install session (empty device response)".into()
+    } else {
+        format!("Failed to parse APK install session ID: {}", trimmed)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_install_session_id() {
+        assert_eq!(
+            parse_install_session_id("Success: created install session [12345]\n").unwrap(),
+            12345
+        );
+        assert_eq!(
+            parse_install_session_id("Success: created install session [ 987654321 ]").unwrap(),
+            987654321
+        );
+        assert!(parse_install_session_id("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]").is_err());
+        assert!(parse_install_session_id("").is_err());
+    }
 }
