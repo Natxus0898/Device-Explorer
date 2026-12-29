@@ -584,10 +584,7 @@ pub async fn run_mirror_stream_channel(
                     tokio::select! {
                         _ = cancel_token.cancelled() => break,
                         timed = tokio::time::timeout(Duration::from_millis(22), stream.read(&mut buf)) => {
-                            match timed {
-                                Ok(r) => Some(r),
-                                Err(_) => None,
-                            }
+                            timed.ok()
                         }
                     }
                 } else {

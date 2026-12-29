@@ -62,13 +62,12 @@ pub async fn write_text_file(
     content: &str,
     use_root: bool,
 ) -> AppResult<()> {
-    if !use_root {
-        if push_bytes_sync(serial, content.as_bytes(), remote_path, 0o644)
+    if !use_root
+        && push_bytes_sync(serial, content.as_bytes(), remote_path, 0o644)
             .await
             .is_ok()
-        {
-            return Ok(());
-        }
+    {
+        return Ok(());
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
     let cmd = format!(

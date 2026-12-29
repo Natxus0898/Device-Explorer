@@ -137,7 +137,8 @@ pub async fn list_mdns_services() -> AppResult<Vec<MdnsServiceInfo>> {
 }
 
 pub async fn wireless_adb_pair(addr: &str, code: &str) -> AppResult<String> {
-    host_pair(addr, code).await
+    let secret_code = crate::security::SecretString::from_str(code);
+    host_pair(addr, secret_code.as_str()).await
 }
 
 /// Disconnect any stale offline transport for `addr`, then perform a fresh `host:connect`.

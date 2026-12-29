@@ -513,7 +513,7 @@ export const AboutModal: React.FC = () => {
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 Device Explorer
               </h2>
-              <p className="text-[11px] text-zinc-500">v1.3.0 • Native Rust + Tauri v2</p>
+              <p className="text-[11px] text-zinc-500">v1.4.0 • Native Rust + Tauri v2</p>
             </div>
           </div>
           <button

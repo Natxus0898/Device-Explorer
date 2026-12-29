@@ -678,7 +678,7 @@ pub fn parse_active_windows(raw: &str) -> Vec<ActiveAppWindow> {
             }
         }
         for tok in trimmed.split(|c: char| c.is_whitespace() || c == '{' || c == '}') {
-            let cleaned = tok.trim_end_matches(|c: char| matches!(c, ':' | ',' | ')'));
+            let cleaned = tok.trim_end_matches([':', ',', ')']);
             if let Some((pkg, act)) = cleaned.split_once('/') {
                 if pkg.contains('.')
                     && !act.is_empty()

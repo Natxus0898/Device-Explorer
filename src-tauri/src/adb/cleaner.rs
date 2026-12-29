@@ -1120,6 +1120,7 @@ pub async fn execute_cleaner_action(
 
             if !remote_apks.is_empty() {
                 let pkg_dir = base_dir.join(pkg);
+                crate::security::verify_no_reparse_ancestors(&pkg_dir)?;
                 tokio::fs::create_dir_all(&pkg_dir).await?;
                 let mut used_names: HashSet<String> = HashSet::new();
 
@@ -1229,6 +1230,42 @@ pub async fn execute_cleaner_action(
     } else {
         clean
     };
+
+    if ok {
+        match action {
+            CleanerAction::Uninstall
+            | CleanerAction::UninstallKeepData
+            | CleanerAction::Disable => {
+                let kind = match action {
+                    CleanerAction::Disable => crate::models::JournalActionKind::Disable,
+                    _ => crate::models::JournalActionKind::Uninstall,
+                };
+                let entry = crate::models::DeviceJournalEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    serial: serial.to_string(),
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                    package_name: pkg.to_string(),
+                    display_name: resolve_display_name(pkg),
+                    action: kind,
+                    is_system,
+                    is_uninstalled_for_user: is_system
+                        && matches!(
+                            action,
+                            CleanerAction::Uninstall | CleanerAction::UninstallKeepData
+                        ),
+                    permission_name: None,
+                    backup_paths: backup_paths.clone(),
+                    total_bytes: 0,
+                    restored: false,
+                };
+                let _ = crate::journal::append_entry(serial, &entry);
+            }
+            CleanerAction::Restore => {
+                let _ = crate::journal::mark_restored(serial, &format!("pkg:{}", pkg));
+            }
+            CleanerAction::ClearData => {}
+        }
+    }
 
     Ok(CleanerActionItemResult {
         package_name: pkg.to_string(),

@@ -31,10 +31,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
     let tmp_path = path.with_extension("json.tmp");
     let payload = serde_json::to_string_pretty(value)?;
     std::fs::write(&tmp_path, payload)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp_path, path)?;
+    crate::security::rename_atomic_retry(&tmp_path, path)?;
     Ok(())
 }
 

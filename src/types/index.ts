@@ -538,3 +538,24 @@ export interface AppPreviewInfo {
   firstInstallTime: string | null;
   lastUpdateTime: string | null;
 }
+
+export type JournalActionKind =
+  | "uninstall"
+  | "disable"
+  | "perm_grant"
+  | "perm_revoke";
+
+export interface DeviceJournalEntry {
+  id: string;
+  serial: string;
+  timestampMs: number;
+  packageName: string;
+  displayName: string;
+  action: JournalActionKind;
+  isSystem: boolean;
+  isUninstalledForUser: boolean;
+  permissionName: string | null;
+  backupPaths: string[];
+  totalBytes: number;
+  restored: boolean;
+}

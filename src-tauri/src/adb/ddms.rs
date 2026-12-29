@@ -127,9 +127,8 @@ fn read_utf16be_chars(data: &[u8], cursor: &mut usize, char_count: usize) -> App
         )));
     }
     let mut units = Vec::with_capacity(char_count);
-    for pair in data[*cursor..*cursor + byte_len].chunks_exact(2) {
-        let lo = *pair.get(1).unwrap_or(&0);
-        units.push(u16::from_be_bytes([pair[0], lo]));
+    for pair in data[*cursor..*cursor + byte_len].as_chunks::<2>().0 {
+        units.push(u16::from_be_bytes(*pair));
     }
     *cursor += byte_len;
     Ok(String::from_utf16_lossy(&units))
@@ -407,6 +406,7 @@ async fn probe_jdwp_process(serial: String, pid: u32) -> AppResult<JdwpProbeDeta
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_ps_processes(raw: &str) -> (HashMap<u32, (String, u64, String)>, HashMap<String, (u32, String, u64)>) {
     let mut by_pid: HashMap<u32, (String, u64, String)> = HashMap::new();
     let mut by_name: HashMap<String, (u32, String, u64)> = HashMap::new();
@@ -451,7 +451,7 @@ fn parse_window_manager_packages(raw: &str) -> Vec<(String, Vec<String>)> {
         let after = &line[win_start + "Window{".len()..];
         let inner = after.split('}').next().unwrap_or(after);
         for tok in inner.split_whitespace() {
-            let cleaned = tok.trim_end_matches(|c: char| matches!(c, ':' | ','));
+            let cleaned = tok.trim_end_matches([':', ',']);
             if let Some((pkg, act)) = cleaned.split_once('/') {
                 if pkg.contains('.')
                     && !act.is_empty()

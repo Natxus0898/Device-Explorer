@@ -5,8 +5,8 @@ use crate::models::{GfxInfoSummary, MemInfoSummary, ProcessMetric};
 
 /// Parse a memory size token such as `123M`, `45K`, `1.2G`, or raw KB integer into KB.
 fn parse_size_kb(token: &str) -> u64 {
-    let t = token.trim().trim_end_matches(|c| c == 'B' || c == 'b');
-    let t = t.trim_end_matches(|c| c == 'i' || c == 'I');
+    let t = token.trim().trim_end_matches(['B', 'b']);
+    let t = t.trim_end_matches(['i', 'I']);
     if t.is_empty() {
         return 0;
     }

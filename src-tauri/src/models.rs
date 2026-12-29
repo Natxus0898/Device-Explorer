@@ -700,3 +700,29 @@ pub struct AppPreviewInfo {
     pub first_install_time: Option<String>,
     pub last_update_time: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalActionKind {
+    Uninstall,
+    Disable,
+    PermGrant,
+    PermRevoke,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceJournalEntry {
+    pub id: String,
+    pub serial: String,
+    pub timestamp_ms: i64,
+    pub package_name: String,
+    pub display_name: String,
+    pub action: JournalActionKind,
+    pub is_system: bool,
+    pub is_uninstalled_for_user: bool,
+    pub permission_name: Option<String>,
+    pub backup_paths: Vec<String>,
+    pub total_bytes: u64,
+    pub restored: bool,
+}

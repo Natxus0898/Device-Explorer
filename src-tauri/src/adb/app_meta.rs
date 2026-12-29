@@ -706,21 +706,19 @@ fn parse_arsc_for_ids(data: &[u8], target_ids: &HashSet<u32>) -> HashMap<u32, Ve
             CHUNK_STRING_POOL => {
                 global_strings = parse_string_pool(data, offset, csize);
             }
-            CHUNK_TABLE_PACKAGE => {
-                if offset + 12 <= cend {
-                    let pkg_id = read_u32_le(data, offset + 8).unwrap_or(0) & 0xFF;
-                    let has_pkg_target = target_ids.iter().any(|id| ((id >> 24) & 0xFF) == pkg_id);
-                    if has_pkg_target {
-                        parse_arsc_package(
-                            data,
-                            offset.saturating_add(cheader),
-                            cend,
-                            pkg_id,
-                            &global_strings,
-                            target_ids,
-                            &mut results,
-                        );
-                    }
+            CHUNK_TABLE_PACKAGE if offset + 12 <= cend => {
+                let pkg_id = read_u32_le(data, offset + 8).unwrap_or(0) & 0xFF;
+                let has_pkg_target = target_ids.iter().any(|id| ((id >> 24) & 0xFF) == pkg_id);
+                if has_pkg_target {
+                    parse_arsc_package(
+                        data,
+                        offset.saturating_add(cheader),
+                        cend,
+                        pkg_id,
+                        &global_strings,
+                        target_ids,
+                        &mut results,
+                    );
                 }
             }
             _ => {}
@@ -1043,7 +1041,7 @@ async fn extract_best_icon(
     arsc_bytes: &[u8],
     candidates: &mut [IconCandidate],
 ) -> Option<String> {
-    candidates.sort_by(|a, b| b.score.cmp(&a.score));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
 
     for cand in candidates.iter().filter(|c| c.is_raster).take(3) {
         let bytes = extract_zip_entry_with_split_fallback(serial, base_apk, &cand.path).await;
@@ -1239,7 +1237,7 @@ async fn render_xml_icon_to_data_url(
             }
             _ => {}
         }
-        fg_candidates.sort_by(|a, b| b.score.cmp(&a.score));
+        fg_candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
 
         for cand in fg_candidates.iter().filter(|c| c.is_raster).take(2) {
             let bytes = extract_zip_entry_with_split_fallback(serial, base_apk, &cand.path).await;

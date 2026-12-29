@@ -13,14 +13,15 @@ use crate::adb::{
     snapshot, sync, tunnels,
 };
 use crate::error::{AppError, AppResult};
+use crate::journal;
 use crate::models::{
     ActiveAppWindow, AppCleanerScanResponse, AppPreviewInfo, AppSettings, BookmarkData,
     CleanerAction, CleanerActionItemResult, CleanerBatchItem, ConflictAction, ConflictItem,
     DashboardInfo,
-    DdmsProcessInfo, DeviceCapabilities, DeviceInfo, DisplayInfo, FileEntry, FilePreviewKind,
-    FilePreviewResponse, GfxInfoSummary, IntentRequest, LayoutCaptureResponse, LayoutNode, LintHit,
-    ListDirResponse, MdnsServiceInfo, MemInfoSummary, PackageDetails, PackageInfo,
-    PackagePermission, ProcessMetric, SavedWirelessEndpoint, ScreenshotResponse,
+    DdmsProcessInfo, DeviceCapabilities, DeviceInfo, DeviceJournalEntry, DisplayInfo, FileEntry,
+    FilePreviewKind, FilePreviewResponse, GfxInfoSummary, IntentRequest, LayoutCaptureResponse,
+    LayoutNode, LintHit, ListDirResponse, MdnsServiceInfo, MemInfoSummary, PackageDetails,
+    PackageInfo, PackagePermission, ProcessMetric, SavedWirelessEndpoint, ScreenshotResponse,
     ShellCommandResult, SnapshotDetail, SnapshotMeta, TunnelEntry, UploadPlanItem,
 };
 use crate::storage;
@@ -238,6 +239,7 @@ pub async fn upload_items(
     Ok(task_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_upload_task(
     app: AppHandle,
     tasks: TaskManager,
@@ -693,6 +695,7 @@ async fn download_items_inner(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_cross_device(
     app: AppHandle,
     tasks: State<'_, TaskManager>,
@@ -1836,4 +1839,21 @@ pub async fn cleaner_peek_app_screen(
     app_meta::peek_app_screen(&serial, &package_name)
         .await
         .map_err(Into::into)
+}
+
+// --- Persistent Reversible Device Action Journal Commands ---
+
+#[tauri::command]
+pub async fn journal_list_entries(serial: String) -> Result<Vec<DeviceJournalEntry>, String> {
+    journal::list_entries(&serial).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn journal_mark_restored(serial: String, entry_id: String) -> Result<(), String> {
+    journal::mark_restored(&serial, &entry_id).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn journal_clear(serial: String) -> Result<(), String> {
+    journal::clear_journal(&serial).map_err(Into::into)
 }

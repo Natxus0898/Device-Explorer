@@ -1,7 +1,9 @@
 pub mod adb;
 pub mod commands;
 pub mod error;
+pub mod journal;
 pub mod models;
+pub mod security;
 pub mod storage;
 pub mod tasks;
 
@@ -221,6 +223,9 @@ pub fn run() {
             commands::cleaner_trim_caches,
             commands::cleaner_get_app_preview,
             commands::cleaner_peek_app_screen,
+            commands::journal_list_entries,
+            commands::journal_mark_restored,
+            commands::journal_clear,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

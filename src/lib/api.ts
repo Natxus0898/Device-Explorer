@@ -11,6 +11,7 @@ import type {
   CleanerBatchItem,
   CleanerBatchProgressEvent,
   ConflictItem,
+  DeviceJournalEntry,
   DashboardInfo,
   DeviceInfo,
   FilePreviewResponse,
@@ -645,4 +646,14 @@ export const api = {
     listen<CleanerBatchProgressEvent>("cleaner-batch-progress", (e) =>
       cb(e.payload)
     ),
+
+  // Persistent Reversible Action Journal
+  journalListEntries: (serial: string) =>
+    invoke<DeviceJournalEntry[]>("journal_list_entries", { serial }),
+
+  journalMarkRestored: (serial: string, entryId: string) =>
+    invoke<void>("journal_mark_restored", { serial, entryId }),
+
+  journalClear: (serial: string) =>
+    invoke<void>("journal_clear", { serial }),
 };

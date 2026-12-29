@@ -14,27 +14,45 @@ jobs:
   build-and-test:
     name: Build & Test (Windows)
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Disable Windows Defender real-time monitoring
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          $paths = @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", $env:CARGO_HOME) | Where-Object { $_ } | Select-Object -Unique
+          if ($paths) {
+            Add-MpPreference -ExclusionPath $paths
+          }
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
       - name: Type-check & build frontend
         run: bun run build
+
+      - name: Run Rust Clippy
+        working-directory: src-tauri
+        run: cargo clippy --lib -- -D warnings
 
       - name: Run Rust unit tests
         working-directory: src-tauri

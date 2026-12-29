@@ -787,6 +787,7 @@ fn parse_df_k(df_sec: &str) -> Vec<StoragePartition> {
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_device_search_stream(
     app: AppHandle,
     serial: String,

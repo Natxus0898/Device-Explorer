@@ -18,6 +18,7 @@ import {
   FolderOpen,
   HardDrive,
   History,
+  LayoutGrid,
   Loader2,
   Maximize2,
   Minimize2,
@@ -43,10 +44,10 @@ import type {
   AppCleanerEntry,
   AppCleanerScanResponse,
   AppPreviewInfo,
-  CleanerAction,
   CleanerActionItemResult,
   CleanerBatchItem,
   CleanerBatchProgressEvent,
+  DeviceJournalEntry,
   InstallSource,
   SafetyTier,
 } from "../types";
@@ -100,18 +101,7 @@ interface UndoRecord {
   prevQueued?: QueuedCleanerItem;
 }
 
-interface SessionHistoryItem {
-  id: string;
-  packageName: string;
-  displayName: string;
-  action: CleanerAction;
-  isSystem: boolean;
-  isUninstalledForUser: boolean;
-  totalBytes: number;
-  backupPaths: string[];
-  timestampMs: number;
-  restored?: boolean;
-}
+const TREEMAP_MAX_CELLS = 24;
 
 type BatchItemLiveStatus = {
   status: "pending" | "running" | "ok" | "error";
@@ -356,6 +346,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const [trimmingCaches, setTrimmingCaches] = useState(false);
 
   const [view, setView] = useState<"buckets" | "deck">("buckets");
+  const [overviewMode, setOverviewMode] = useState<"buckets" | "treemap">("buckets");
   const [activeBucketId, setActiveBucketId] = useState<BucketId | null>(null);
   const [deckApps, setDeckApps] = useState<AppCleanerEntry[]>([]);
   const [deckIndex, setDeckIndex] = useState(0);
@@ -374,7 +365,8 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const [executing, setExecuting] = useState(false);
   const [batchResults, setBatchResults] = useState<Record<string, CleanerActionItemResult>>({});
   const [overlayState, setOverlayState] = useState<CleanupOverlayState | null>(null);
-  const [sessionHistory, setSessionHistory] = useState<SessionHistoryItem[]>([]);
+  const [journalEntries, setJournalEntries] = useState<DeviceJournalEntry[]>([]);
+  const [clearingJournal, setClearingJournal] = useState(false);
   const [restoringPkg, setRestoringPkg] = useState<string | null>(null);
 
   const dismissTimerRef = useRef<number | null>(null);
@@ -422,6 +414,19 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     [serial]
   );
 
+  const loadJournal = useCallback(async (targetSerial: string) => {
+    if (!targetSerial) return;
+    try {
+      const entries = await api.journalListEntries(targetSerial);
+      const cleanerEntries = entries
+        .filter((e) => e.action === "uninstall" || e.action === "disable")
+        .sort((a, b) => b.timestampMs - a.timestampMs);
+      setJournalEntries(cleanerEntries);
+    } catch {
+      // Best-effort persistent journal hydration
+    }
+  }, []);
+
   const runScan = useCallback(
     async (targetSerial: string, forceRefresh = false) => {
       if (!targetSerial) return;
@@ -456,6 +461,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
       dismissTimerRef.current = null;
     }
     setView("buckets");
+    setOverviewMode("buckets");
     setActiveBucketId(null);
     setDeckApps([]);
     setDeckIndex(0);
@@ -464,7 +470,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     setSheetMode("none");
     setBatchResults({});
     setOverlayState(null);
-    setSessionHistory([]);
+    setJournalEntries([]);
     setScanError(null);
     setPeekingPkg(null);
 
@@ -489,6 +495,8 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     }
     setPeekScreens(hydratedPeeks);
 
+    void loadJournal(serial);
+
     const cached = cleanerScanCache.get(serial);
     if (cached) {
       setScan(cached);
@@ -496,7 +504,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
       setScan(null);
       void runScan(serial, false);
     }
-  }, [serial, runScan]);
+  }, [serial, runScan, loadJournal]);
 
   useEffect(() => {
     return () => {
@@ -693,11 +701,26 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const nextCard = view === "deck" ? deckApps[deckIndex + 1] ?? null : null;
   const deckComplete = view === "deck" && deckApps.length > 0 && deckIndex >= deckApps.length;
 
-  const openBucket = (bucket: BucketDef) => {
+  const allUserBucket = useMemo(
+    () => buckets.find((b) => b.id === "all_user") ?? null,
+    [buckets]
+  );
+
+  // Prefetch previews for top treemap cells when Storage Map is active
+  useEffect(() => {
+    if (view !== "buckets" || overviewMode !== "treemap" || !serial || !allUserBucket) return;
+    const topApps = allUserBucket.apps.slice(0, TREEMAP_MAX_CELLS);
+    for (const app of topApps) {
+      ensurePreview(app);
+    }
+  }, [view, overviewMode, serial, allUserBucket, ensurePreview]);
+
+  const openBucket = (bucket: BucketDef, startIndex = 0) => {
     if (bucket.apps.length === 0) return;
+    const clamped = Math.max(0, Math.min(startIndex, bucket.apps.length - 1));
     setActiveBucketId(bucket.id);
     setDeckApps(bucket.apps);
-    setDeckIndex(0);
+    setDeckIndex(clamped);
     setUndoStack([]);
     setView("deck");
   };
@@ -945,7 +968,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
       const resultMap: Record<string, CleanerActionItemResult> = {};
       const succeededActions = new Map<string, CleanerBatchItem>();
       const succeededPkgs = new Set<string>();
-      const newHistory: SessionHistoryItem[] = [];
+      const newJournalEntries: DeviceJournalEntry[] = [];
       const finalStatus: Record<string, BatchItemLiveStatus> = { ...initialStatus };
       let okCount = 0;
       let failCount = 0;
@@ -963,16 +986,19 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
           if (batchItem) succeededActions.set(r.packageName, batchItem);
           const qItem = snapshotQueue.find((q) => q.app.packageName === r.packageName);
           if (qItem) {
-            newHistory.push({
+            newJournalEntries.push({
               id: `${Date.now()}_${r.packageName}`,
+              serial,
+              timestampMs: Date.now(),
               packageName: qItem.app.packageName,
               displayName: getAppName(qItem.app),
-              action: r.action,
+              action: r.action === "disable" ? "disable" : "uninstall",
               isSystem: qItem.app.isSystem,
               isUninstalledForUser: qItem.app.isSystem && r.action === "uninstall",
-              totalBytes: qItem.app.totalBytes,
+              permissionName: null,
               backupPaths: r.backupPaths ?? [],
-              timestampMs: Date.now(),
+              totalBytes: qItem.app.totalBytes,
+              restored: false,
             });
           }
         } else {
@@ -1018,8 +1044,10 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
       }
 
       setBatchResults(resultMap);
-      if (newHistory.length > 0) {
-        setSessionHistory((prev) => [...newHistory, ...prev]);
+      if (newJournalEntries.length > 0) {
+        // Optimistic 0 ms update, then reconcile with persisted journal in background
+        setJournalEntries((prev) => [...newJournalEntries, ...prev]);
+        void loadJournal(serial);
       }
       if (succeededPkgs.size > 0) {
         setQueue((prev) => prev.filter((q) => !succeededPkgs.has(q.app.packageName)));
@@ -1065,7 +1093,8 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
     displayName: string,
     isSystem: boolean,
     isUninstalledForUser: boolean,
-    backupPaths?: string[]
+    backupPaths?: string[],
+    entryId?: string
   ) => {
     if (!serial || restoringPkg) return;
     setRestoringPkg(pkgName);
@@ -1084,15 +1113,43 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
         if (!res.ok) throw new Error(res.message || "Restore failed");
         addToast("success", `Restored ${displayName}`);
       }
-      setSessionHistory((prev) =>
-        prev.map((h) => (h.packageName === pkgName ? { ...h, restored: true } : h))
+      // Optimistically mark restored in state & persist to journal (best-effort)
+      const matchingIds = entryId
+        ? [entryId]
+        : journalEntries
+            .filter((h) => h.packageName === pkgName && !h.restored)
+            .map((h) => h.id);
+      setJournalEntries((prev) =>
+        prev.map((h) =>
+          (entryId ? h.id === entryId : h.packageName === pkgName)
+            ? { ...h, restored: true }
+            : h
+        )
       );
+      for (const id of matchingIds) {
+        void api.journalMarkRestored(serial, id).catch(() => {});
+      }
+      void loadJournal(serial);
       await runScan(serial, true);
       onPackagesMutated();
     } catch (err) {
       addToast("error", `Restore failed: ${String(err)}`);
     } finally {
       setRestoringPkg(null);
+    }
+  };
+
+  const handleClearJournal = async () => {
+    if (!serial || clearingJournal) return;
+    setClearingJournal(true);
+    try {
+      await api.journalClear(serial);
+      setJournalEntries([]);
+      addToast("success", "Cleared action history for this device");
+    } catch (err) {
+      addToast("error", `Failed to clear history: ${String(err)}`);
+    } finally {
+      setClearingJournal(false);
     }
   };
 
@@ -1146,8 +1203,8 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
   const apkPct = (heroStats.apkBytes / heroTotal) * 100;
   const dataPct = (heroStats.dataBytes / heroTotal) * 100;
   const cachePct = (heroStats.cacheBytes / heroTotal) * 100;
-  const showStickyBar = queue.length > 0 || sessionHistory.length > 0;
-  const historyBadgeCount = sessionHistory.length + removedSystemApps.length;
+  const showStickyBar = queue.length > 0 || journalEntries.length > 0;
+  const historyBadgeCount = journalEntries.length + removedSystemApps.length;
   const hasSecondaryCards =
     internalModulesBucket.apps.length > 0 || removedSystemApps.length > 0;
 
@@ -1225,44 +1282,101 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between px-0.5">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Smart Triage Buckets</span>
-            <span className="text-[10px] text-zinc-400">Pick a bucket to rapid-triage</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                {overviewMode === "buckets" ? "Smart Triage Buckets" : "Storage Map"}
+              </span>
+              <span className="hidden @[460px]/dock:inline text-[10px] text-zinc-400">
+                {overviewMode === "buckets"
+                  ? "Pick a bucket to rapid-triage"
+                  : `Top ${TREEMAP_MAX_CELLS} largest user apps · click any cell to triage`}
+              </span>
+            </div>
+            <div
+              role="tablist"
+              aria-label="Overview display mode"
+              className="inline-flex items-center p-0.5 rounded-lg bg-zinc-200/70 dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800/90 shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={overviewMode === "buckets"}
+                onClick={() => setOverviewMode("buckets")}
+                className={`h-6 px-2.5 rounded-md text-[11px] font-medium transition-all cursor-pointer inline-flex items-center gap-1 ${
+                  overviewMode === "buckets"
+                    ? "bg-white dark:bg-[#1c1c22] text-zinc-900 dark:text-zinc-50 shadow-xs"
+                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                <span>Buckets</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={overviewMode === "treemap"}
+                onClick={() => setOverviewMode("treemap")}
+                className={`h-6 px-2.5 rounded-md text-[11px] font-medium transition-all cursor-pointer inline-flex items-center gap-1 ${
+                  overviewMode === "treemap"
+                    ? "bg-white dark:bg-[#1c1c22] text-zinc-900 dark:text-zinc-50 shadow-xs"
+                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                <LayoutGrid className="w-3 h-3" />
+                <span>Storage Map</span>
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 @[420px]/dock:grid-cols-2 @[760px]/dock:grid-cols-3 gap-2.5">
-            {buckets.map((bucket) => {
-              const Icon = bucket.icon;
-              const styles = BUCKET_ACCENT_STYLES[bucket.accent];
-              const isEmpty = bucket.apps.length === 0;
-              return (
-                <button
-                  key={bucket.id}
-                  type="button"
-                  disabled={isEmpty}
-                  onClick={() => openBucket(bucket)}
-                  className={`group text-left rounded-xl p-3 bg-white dark:bg-[#141419] border border-zinc-200/90 dark:border-zinc-800/90 transition-all ${
-                    isEmpty ? "opacity-50 cursor-not-allowed" : `${styles.borderHover} hover:shadow-sm cursor-pointer active:scale-[0.99]`
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${styles.iconWrap}`}>
-                      <Icon className="w-4 h-4" />
+          {overviewMode === "buckets" ? (
+            <div className="grid grid-cols-1 @[420px]/dock:grid-cols-2 @[760px]/dock:grid-cols-3 gap-2.5">
+              {buckets.map((bucket) => {
+                const Icon = bucket.icon;
+                const styles = BUCKET_ACCENT_STYLES[bucket.accent];
+                const isEmpty = bucket.apps.length === 0;
+                return (
+                  <button
+                    key={bucket.id}
+                    type="button"
+                    disabled={isEmpty}
+                    onClick={() => openBucket(bucket)}
+                    className={`group text-left rounded-xl p-3 bg-white dark:bg-[#141419] border border-zinc-200/90 dark:border-zinc-800/90 transition-all ${
+                      isEmpty ? "opacity-50 cursor-not-allowed" : `${styles.borderHover} hover:shadow-sm cursor-pointer active:scale-[0.99]`
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${styles.iconWrap}`}>
+                        <Icon className="w-4 h-4" />
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px] font-semibold tabular-nums">
+                        <span className={styles.badge}>{formatBytes(bucket.totalBytes)}</span>
+                        {!isEmpty && <ChevronRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200 group-hover:translate-x-0.5 transition-transform" />}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1 text-[11px] font-semibold tabular-nums">
-                      <span className={styles.badge}>{formatBytes(bucket.totalBytes)}</span>
-                      {!isEmpty && <ChevronRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200 group-hover:translate-x-0.5 transition-transform" />}
+                    <div className="mt-2.5 flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">{bucket.title}</span>
+                      <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800/90 text-zinc-500 dark:text-zinc-400 shrink-0">{bucket.apps.length}</span>
                     </div>
-                  </div>
-                  <div className="mt-2.5 flex items-baseline justify-between gap-2">
-                    <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">{bucket.title}</span>
-                    <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800/90 text-zinc-500 dark:text-zinc-400 shrink-0">{bucket.apps.length}</span>
-                  </div>
-                  <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">{bucket.description}</p>
-                </button>
-              );
-            })}
-          </div>
+                    <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">{bucket.description}</p>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <StorageTreemap
+              apps={allUserBucket?.apps ?? []}
+              getAppName={getAppName}
+              onSelectApp={(app) => {
+                if (!allUserBucket) return;
+                const idx = allUserBucket.apps.findIndex((a) => a.packageName === app.packageName);
+                openBucket(allUserBucket, idx >= 0 ? idx : 0);
+              }}
+              onSelectOther={() => {
+                if (!allUserBucket) return;
+                openBucket(allUserBucket, TREEMAP_MAX_CELLS);
+              }}
+            />
+          )}
 
           {hasSecondaryCards && (
             <div className="pt-1 space-y-2">
@@ -1664,31 +1778,64 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <RotateCcw className="w-4 h-4 text-sky-500 shrink-0" />
                 <div className="min-w-0">
-                  <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">Session History &amp; 1-Click Restore</h3>
-                  <p className="text-[11px] text-zinc-500">Restore frozen apps, backed-up APKs, or uninstalled system packages</p>
+                  <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">Action History &amp; 1-Click Restore</h3>
+                  <p className="text-[11px] text-zinc-500">Persistent across restarts · restore frozen apps, backed-up APKs, or system packages</p>
                 </div>
               </div>
-              <button type="button" onClick={() => setSheetMode("none")} className="p-1 rounded-md text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {journalEntries.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={clearingJournal}
+                    onClick={() => void handleClearJournal()}
+                    className="h-6 px-2 rounded-md text-[11px] font-medium text-zinc-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition-colors cursor-pointer"
+                  >
+                    {clearingJournal ? "Clearing…" : "Clear History"}
+                  </button>
+                )}
+                <button type="button" onClick={() => setSheetMode("none")} className="p-1 rounded-md text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-4">
-              {sessionHistory.length > 0 && (
+              {journalEntries.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 px-1">This Session ({sessionHistory.length})</div>
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Action History ({journalEntries.length})
+                    </span>
+                    <span className="text-[10px] text-zinc-400">Saved on device journal</span>
+                  </div>
                   <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200/70 dark:divide-zinc-800/70 overflow-hidden bg-zinc-50/50 dark:bg-[#101014]">
-                    {sessionHistory.map((item) => {
+                    {journalEntries.map((item) => {
                       const canRestore = !item.restored && (item.action === "disable" || item.isSystem || item.isUninstalledForUser || item.backupPaths.length > 0);
                       const isBusy = restoringPkg === item.packageName;
+                      const formattedDate = new Date(item.timestampMs).toLocaleDateString(undefined, {
+                        month: "short",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      });
                       return (
                         <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{item.displayName}</span>
                               <span className={`px-1.5 py-0.2 rounded text-[9px] font-semibold uppercase ${item.action === "disable" ? "bg-amber-500/15 text-amber-600 dark:text-amber-400" : "bg-rose-500/15 text-rose-600 dark:text-rose-400"}`}>{item.action === "disable" ? "Frozen" : "Removed"}</span>
                               {item.backupPaths.length > 0 && <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">APK backed up</span>}
                             </div>
-                            <div className="text-[10px] font-mono text-zinc-400 truncate">{item.packageName}</div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-zinc-400 tabular-nums">
+                              <span className="font-mono truncate">{item.packageName}</span>
+                              <span>·</span>
+                              <span className="shrink-0">{formattedDate}</span>
+                              {item.totalBytes > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono shrink-0">{formatBytes(item.totalBytes)}</span>
+                                </>
+                              )}
+                            </div>
                           </div>
                           <div className="shrink-0">
                             {item.restored ? (
@@ -1697,7 +1844,7 @@ export const AppCleanerView: React.FC<AppCleanerViewProps> = ({
                               <button
                                 type="button"
                                 disabled={Boolean(restoringPkg)}
-                                onClick={() => void handleRestorePackage(item.packageName, item.displayName, item.isSystem, item.isUninstalledForUser, item.backupPaths)}
+                                onClick={() => void handleRestorePackage(item.packageName, item.displayName, item.isSystem, item.isUninstalledForUser, item.backupPaths, item.id)}
                                 className="h-6 px-2.5 rounded-md text-[11px] font-medium bg-sky-500/12 hover:bg-sky-500/20 text-sky-600 dark:text-sky-300 border border-sky-500/25 disabled:opacity-40 transition-colors cursor-pointer inline-flex items-center gap-1"
                               >
                                 {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
@@ -2195,6 +2342,354 @@ const CleanupProgressOverlay: React.FC<CleanupProgressOverlayProps> = ({
               Done
             </button>
           </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+type TreemapTone = "unused" | "bloat" | "active" | "other";
+
+interface TreemapCell {
+  key: string;
+  label: string;
+  totalBytes: number;
+  tone: TreemapTone;
+  app?: AppCleanerEntry;
+  otherCount?: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const TREEMAP_TONE_STYLES: Record<TreemapTone, { cell: string; size: string; dot: string }> = {
+  unused: {
+    cell: "bg-amber-500/14 hover:bg-amber-500/24 dark:bg-amber-500/16 dark:hover:bg-amber-500/26 border-amber-500/30 hover:border-amber-500/55 text-amber-950 dark:text-amber-100",
+    size: "text-amber-700 dark:text-amber-300",
+    dot: "bg-amber-500",
+  },
+  bloat: {
+    cell: "bg-emerald-500/14 hover:bg-emerald-500/24 dark:bg-emerald-500/16 dark:hover:bg-emerald-500/26 border-emerald-500/30 hover:border-emerald-500/55 text-emerald-950 dark:text-emerald-100",
+    size: "text-emerald-700 dark:text-emerald-300",
+    dot: "bg-emerald-500",
+  },
+  active: {
+    cell: "bg-indigo-500/14 hover:bg-indigo-500/24 dark:bg-indigo-500/16 dark:hover:bg-indigo-500/26 border-indigo-500/30 hover:border-indigo-500/55 text-indigo-950 dark:text-indigo-100",
+    size: "text-indigo-700 dark:text-indigo-300",
+    dot: "bg-indigo-500",
+  },
+  other: {
+    cell: "bg-slate-500/12 hover:bg-slate-500/20 dark:bg-slate-500/15 dark:hover:bg-slate-500/25 border-slate-400/30 dark:border-slate-600/40 hover:border-slate-400/60 text-slate-800 dark:text-slate-200",
+    size: "text-slate-600 dark:text-slate-400",
+    dot: "bg-slate-400",
+  },
+};
+
+interface SquarifyInput {
+  key: string;
+  label: string;
+  totalBytes: number;
+  tone: TreemapTone;
+  app?: AppCleanerEntry;
+  otherCount?: number;
+  area: number;
+}
+
+function worstAspectRatio(row: SquarifyInput[], side: number): number {
+  if (row.length === 0 || side <= 0) return Number.POSITIVE_INFINITY;
+  let sum = 0;
+  let maxA = 0;
+  let minA = Number.POSITIVE_INFINITY;
+  for (const item of row) {
+    sum += item.area;
+    if (item.area > maxA) maxA = item.area;
+    if (item.area < minA) minA = item.area;
+  }
+  if (sum <= 0 || minA <= 0) return Number.POSITIVE_INFINITY;
+  const s2 = side * side;
+  const sum2 = sum * sum;
+  return Math.max((s2 * maxA) / sum2, sum2 / (s2 * minA));
+}
+
+function computeSquarifiedTreemap(inputs: Omit<SquarifyInput, "area">[]): TreemapCell[] {
+  if (inputs.length === 0) return [];
+  const virtualW = 160;
+  const virtualH = 100;
+  const totalValue = inputs.reduce((acc, it) => acc + Math.max(1, it.totalBytes), 0);
+  const totalArea = virtualW * virtualH;
+
+  const remaining: SquarifyInput[] = inputs
+    .map((it) => ({
+      ...it,
+      area: (Math.max(1, it.totalBytes) / totalValue) * totalArea,
+    }))
+    .sort((a, b) => b.area - a.area);
+
+  const cells: TreemapCell[] = [];
+  let x = 0;
+  let y = 0;
+  let w = virtualW;
+  let h = virtualH;
+  let idx = 0;
+
+  while (idx < remaining.length && w > 0.0001 && h > 0.0001) {
+    const shortSide = Math.min(w, h);
+    const row: SquarifyInput[] = [remaining[idx]];
+    idx++;
+
+    while (idx < remaining.length) {
+      const candidate = [...row, remaining[idx]];
+      if (worstAspectRatio(candidate, shortSide) <= worstAspectRatio(row, shortSide)) {
+        row.push(remaining[idx]);
+        idx++;
+      } else {
+        break;
+      }
+    }
+
+    const rowSum = row.reduce((acc, it) => acc + it.area, 0);
+    if (w >= h) {
+      const stripW = Math.min(w, rowSum / h);
+      let curY = y;
+      for (const item of row) {
+        const itemH = stripW > 0 ? item.area / stripW : 0;
+        cells.push({
+          key: item.key,
+          label: item.label,
+          totalBytes: item.totalBytes,
+          tone: item.tone,
+          app: item.app,
+          otherCount: item.otherCount,
+          x: (x / virtualW) * 100,
+          y: (curY / virtualH) * 100,
+          w: (stripW / virtualW) * 100,
+          h: (itemH / virtualH) * 100,
+        });
+        curY += itemH;
+      }
+      x += stripW;
+      w -= stripW;
+    } else {
+      const stripH = Math.min(h, rowSum / w);
+      let curX = x;
+      for (const item of row) {
+        const itemW = stripH > 0 ? item.area / stripH : 0;
+        cells.push({
+          key: item.key,
+          label: item.label,
+          totalBytes: item.totalBytes,
+          tone: item.tone,
+          app: item.app,
+          otherCount: item.otherCount,
+          x: (curX / virtualW) * 100,
+          y: (y / virtualH) * 100,
+          w: (itemW / virtualW) * 100,
+          h: (stripH / virtualH) * 100,
+        });
+        curX += itemW;
+      }
+      y += stripH;
+      h -= stripH;
+    }
+  }
+
+  return cells;
+}
+
+interface StorageTreemapProps {
+  apps: AppCleanerEntry[];
+  getAppName: (app: Pick<AppCleanerEntry, "packageName" | "displayName">) => string;
+  onSelectApp: (app: AppCleanerEntry) => void;
+  onSelectOther: () => void;
+}
+
+const StorageTreemap: React.FC<StorageTreemapProps> = ({
+  apps,
+  getAppName,
+  onSelectApp,
+  onSelectOther,
+}) => {
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+
+  const cells = useMemo(() => {
+    if (apps.length === 0) return [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const thirtyDaysSec = 30 * 86400;
+
+    const topApps = apps.slice(0, TREEMAP_MAX_CELLS);
+    const tailApps = apps.slice(TREEMAP_MAX_CELLS);
+
+    const inputs: Omit<SquarifyInput, "area">[] = topApps.map((app) => {
+      let tone: TreemapTone = "active";
+      if (app.safetyTier === "recommended_bloat") {
+        tone = "bloat";
+      } else if (app.lastUsedEpoch === null || nowSec - app.lastUsedEpoch > thirtyDaysSec) {
+        tone = "unused";
+      }
+      return {
+        key: app.packageName,
+        label: getAppName(app),
+        totalBytes: app.totalBytes,
+        tone,
+        app,
+      };
+    });
+
+    if (tailApps.length > 0) {
+      const tailBytes = tailApps.reduce((acc, a) => acc + a.totalBytes, 0);
+      inputs.push({
+        key: "__other__",
+        label: `Other (${tailApps.length} apps)`,
+        totalBytes: tailBytes,
+        tone: "other",
+        otherCount: tailApps.length,
+      });
+    }
+
+    return computeSquarifiedTreemap(inputs);
+  }, [apps, getAppName]);
+
+  const hoveredCell = useMemo(
+    () => (hoveredKey ? cells.find((c) => c.key === hoveredKey) ?? null : null),
+    [cells, hoveredKey]
+  );
+
+  if (apps.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141419] p-6 text-center text-xs text-zinc-500">
+        No launchable user apps found to visualize.
+      </div>
+    );
+  }
+
+  const hoveredUsage = hoveredCell?.app ? formatUsageTelemetry(hoveredCell.app) : null;
+
+  return (
+    <div className="rounded-xl bg-white dark:bg-[#141419] border border-zinc-200/90 dark:border-zinc-800/90 p-3 shadow-xs space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500 dark:text-zinc-400">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-xs bg-amber-500/80" />
+            <span>Unused 30d+</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-xs bg-emerald-500/80" />
+            <span>Safe Bloat</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-xs bg-indigo-500/80" />
+            <span>Active</span>
+          </span>
+          {apps.length > TREEMAP_MAX_CELLS && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-xs bg-slate-400/80" />
+              <span>Other</span>
+            </span>
+          )}
+        </div>
+        <span className="font-mono tabular-nums text-zinc-400">
+          {Math.min(apps.length, TREEMAP_MAX_CELLS)} of {apps.length} apps
+        </span>
+      </div>
+
+      <div
+        className="relative w-full h-[270px] @[640px]/dock:h-[320px] rounded-lg overflow-hidden bg-zinc-100/70 dark:bg-[#0c0c10] border border-zinc-200/80 dark:border-zinc-800/80"
+        onMouseLeave={() => setHoveredKey(null)}
+      >
+        {cells.map((cell) => {
+          const styles = TREEMAP_TONE_STYLES[cell.tone];
+          const showLabel = cell.w >= 9 && cell.h >= 11;
+          const showSize = cell.w >= 11 && cell.h >= 17;
+          const usage = cell.app ? formatUsageTelemetry(cell.app) : null;
+          const nativeTitle = cell.app
+            ? `${cell.label} (${formatBytes(cell.totalBytes)})\nAPK: ${formatBytes(cell.app.apkBytes)} · Data: ${formatBytes(cell.app.dataBytes)} · Cache: ${formatBytes(cell.app.cacheBytes)}\nStatus: ${usage?.label ?? ""}`
+            : `${cell.label} — ${formatBytes(cell.totalBytes)}`;
+
+          return (
+            <div
+              key={cell.key}
+              style={{
+                left: `${cell.x}%`,
+                top: `${cell.y}%`,
+                width: `${cell.w}%`,
+                height: `${cell.h}%`,
+              }}
+              className="absolute p-[1.5px]"
+            >
+              <button
+                type="button"
+                title={nativeTitle}
+                onMouseEnter={() => setHoveredKey(cell.key)}
+                onFocus={() => setHoveredKey(cell.key)}
+                onClick={() => (cell.app ? onSelectApp(cell.app) : onSelectOther())}
+                className={`w-full h-full rounded-md border px-1.5 py-1 text-left flex flex-col justify-between overflow-hidden transition-all cursor-pointer active:scale-[0.985] ${styles.cell}`}
+              >
+                {showLabel && (
+                  <span className="text-[11px] font-semibold leading-tight truncate w-full">
+                    {cell.label}
+                  </span>
+                )}
+                {showSize && (
+                  <span className={`text-[10px] font-mono tabular-nums font-medium truncate w-full ${styles.size}`}>
+                    {formatBytes(cell.totalBytes)}
+                  </span>
+                )}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="min-h-[34px] rounded-lg bg-zinc-50 dark:bg-[#101014] border border-zinc-200/80 dark:border-zinc-800/80 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        {hoveredCell?.app ? (
+          <>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className={`w-2 h-2 rounded-full shrink-0 ${TREEMAP_TONE_STYLES[hoveredCell.tone].dot}`} />
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                {hoveredCell.label}
+              </span>
+              {hoveredUsage && (
+                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium border shrink-0 ${hoveredUsage.tone}`}>
+                  {hoveredUsage.label}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">
+              <span className="inline-flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" />
+                <span>APK {formatBytes(hoveredCell.app.apkBytes)}</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-violet-500" />
+                <span>Data {formatBytes(hoveredCell.app.dataBytes)}</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                <span>Cache {formatBytes(hoveredCell.app.cacheBytes)}</span>
+              </span>
+              <strong className="font-mono text-zinc-800 dark:text-zinc-100">
+                {formatBytes(hoveredCell.totalBytes)}
+              </strong>
+            </div>
+          </>
+        ) : hoveredCell ? (
+          <>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full shrink-0 bg-slate-400" />
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                {hoveredCell.label}
+              </span>
+              <span className="text-[10px] text-zinc-400">Click to triage remaining apps</span>
+            </div>
+            <strong className="font-mono text-[11px] tabular-nums text-zinc-800 dark:text-zinc-100 shrink-0">
+              {formatBytes(hoveredCell.totalBytes)}
+            </strong>
+          </>
+        ) : (
+          <span className="text-[10px] text-zinc-400">
+            Hover any cell for APK / Data / Cache breakdown · Click a cell to open it directly in the Triage Deck
+          </span>
         )}
       </div>
     </div>
