@@ -729,12 +729,10 @@ fn parse_df_k(df_sec: &str) -> Vec<StoragePartition> {
             .get(4)
             .map(|s| s.trim_end_matches('%'))
             .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or_else(|| {
-                if total_kb > 0 {
-                    (used_kb as f64 / total_kb as f64) * 100.0
-                } else {
-                    0.0
-                }
+            .unwrap_or(if total_kb > 0 {
+                (used_kb as f64 / total_kb as f64) * 100.0
+            } else {
+                0.0
             });
         let mount = parts[5..].join(" ");
 
