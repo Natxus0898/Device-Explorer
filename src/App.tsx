@@ -225,6 +225,10 @@ export const App: React.FC = () => {
         return;
       }
       if (e.key === " ") {
+        const lastTyped =
+          (window as unknown as { __deLastTypeAheadMs?: number })
+            .__deLastTypeAheadMs ?? 0;
+        if (Date.now() - lastTyped < 1000) return;
         if (activePanel && activeTab && activeTab.selectedPaths.length === 1) {
           const entry = activeTab.entries.find(
             (x) => x.path === activeTab.selectedPaths[0]

@@ -172,6 +172,7 @@ interface ExplorerStore {
   // Panel & Tab actions
   setActivePanel: (panelId: string) => void;
   addPanel: (serial: string, initialPath?: string) => void;
+  switchPanelSerial: (panelId: string, newSerial: string) => void;
   closePanel: (panelId: string) => void;
   addTab: (panelId: string, initialPath?: string) => void;
   closeTab: (panelId: string, tabId: string) => void;
@@ -316,7 +317,7 @@ interface ExplorerStore {
 }
 
 const DEFAULT_PATH = "/storage/emulated/0";
-const CACHE_TTL_MS = 15_000;
+const CACHE_TTL_MS = 60_000;
 
 let uidCounter = 0;
 export function uid(prefix = "id"): string {
@@ -421,6 +422,21 @@ function getActiveContext(
   const tab = panel.tabs.find((t) => t.id === tid);
   if (!tab) return null;
   return { panel, tab };
+}
+
+export function resolveOnlineSerial(
+  state: ExplorerStore,
+  preferredSerial?: string
+): string | undefined {
+  const onlineDevices = state.devices.filter((d) => d.state === "device");
+  if (preferredSerial && onlineDevices.some((d) => d.serial === preferredSerial)) {
+    return preferredSerial;
+  }
+  const activeSerial = getActiveContext(state)?.panel.serial;
+  if (activeSerial && onlineDevices.some((d) => d.serial === activeSerial)) {
+    return activeSerial;
+  }
+  return onlineDevices[0]?.serial;
 }
 
 let listenersRegistered = false;
@@ -564,8 +580,36 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           }
 
           const online = devices.filter((d) => d.state === "device");
+          const onlineSerials = new Set(online.map((d) => d.serial));
           if (prevPanels.length === 0 && online.length > 0) {
             get().addPanel(online[0].serial);
+          } else if (online.length > 0) {
+            for (const p of get().panels) {
+              if (onlineSerials.has(p.serial)) continue;
+              const prevDev =
+                prevDevices.find((d) => d.serial === p.serial) ??
+                devices.find((d) => d.serial === p.serial);
+              const matched =
+                (prevDev?.physicalSerial
+                  ? online.find(
+                      (d) =>
+                        d.physicalSerial &&
+                        d.physicalSerial === prevDev.physicalSerial
+                    )
+                  : undefined) ??
+                (prevDev?.model
+                  ? online.find((d) => d.model && d.model === prevDev.model)
+                  : undefined) ??
+                (online.length === 1 ? online[0] : undefined);
+              if (matched) {
+                get().switchPanelSerial(p.id, matched.serial);
+                const label = matched.model || matched.device || matched.serial;
+                get().addToast(
+                  "info",
+                  `Switched panel to ${label} (${matched.serial})`
+                );
+              }
+            }
           }
         })
         .catch(() => {});
@@ -663,6 +707,20 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
         pushHistory: false,
         bypassCache: false,
       });
+    }
+  },
+
+  switchPanelSerial: (panelId, newSerial) => {
+    const panel = get().panels.find((p) => p.id === panelId);
+    if (!panel || !newSerial || panel.serial === newSerial) return;
+    set((s) => ({
+      panels: s.panels.map((p) =>
+        p.id === panelId ? { ...p, serial: newSerial } : p
+      ),
+    }));
+    const updated = get().panels.find((p) => p.id === panelId);
+    if (updated) {
+      void get().refreshTab(panelId, updated.activeTabId, true);
     }
   },
 
@@ -1516,12 +1574,8 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   },
 
   installApkFlow: async (kind, serial) => {
-    const ctx = getActiveContext(get());
-    const targetSerial =
-      serial ??
-      ctx?.panel.serial ??
-      get().devices.find((d) => d.state === "device")?.serial;
-    if (!targetSerial) {
+    const initialSerial = resolveOnlineSerial(get(), serial);
+    if (!initialSerial) {
       get().addToast("error", "No connected device available");
       return;
     }
@@ -1538,6 +1592,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     });
     if (!selected || Array.isArray(selected)) return;
 
+    const targetSerial = resolveOnlineSerial(get(), serial) ?? initialSerial;
     try {
       if (kind === "apk") {
         await api.installApk(targetSerial, selected);

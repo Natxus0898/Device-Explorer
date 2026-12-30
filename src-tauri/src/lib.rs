@@ -143,6 +143,7 @@ pub fn run() {
             commands::cancel_task,
             commands::install_apk,
             commands::install_xapk,
+            commands::install_remote_apk,
             commands::get_dashboard_info,
             commands::start_device_search,
             commands::stop_device_search,

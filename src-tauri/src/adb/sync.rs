@@ -469,7 +469,7 @@ pub async fn pull_bytes_sync(
 ) -> AppResult<(Vec<u8>, bool)> {
     let mut raw_stream = open_sync_stream(serial).await?;
     send_sync_req(&mut raw_stream, b"RECV", remote_path).await?;
-    let mut stream = BufReader::with_capacity(128 * 1024, raw_stream);
+    let mut stream = BufReader::with_capacity(256 * 1024, raw_stream);
 
     let mut out = Vec::with_capacity(max_bytes.min(65_536));
     let mut id = [0u8; 4];

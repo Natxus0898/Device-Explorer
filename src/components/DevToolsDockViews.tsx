@@ -1881,6 +1881,30 @@ export const ToolsDockView: React.FC = () => {
   };
 
   // Wireless ADB Pro handlers
+  const activateWirelessPanel = (addr: string) => {
+    const trimmed = addr.trim();
+    if (!trimmed) return;
+    const state = useExplorerStore.getState();
+    const onlineDevices = state.devices.filter((d) => d.state === "device");
+    const onlineSerials = new Set(onlineDevices.map((d) => d.serial));
+    const matched =
+      onlineDevices.find((d) => d.serial === trimmed) ??
+      onlineDevices.find((d) => d.serial.startsWith(`${trimmed}:`)) ??
+      (onlineDevices.length === 1 ? onlineDevices[0] : undefined);
+    const connectedSerial = matched?.serial ?? trimmed;
+
+    if (state.panels.length === 0) {
+      state.addPanel(connectedSerial);
+      return;
+    }
+
+    const activePanel =
+      state.panels.find((p) => p.id === state.activePanelId) ?? state.panels[0];
+    if (activePanel && !onlineSerials.has(activePanel.serial)) {
+      state.switchPanelSerial(activePanel.id, connectedSerial);
+    }
+  };
+
   const handlePromoteUsbToWifi = async () => {
     if (!serial) return;
     setBusyAction("promote_wifi");
@@ -1889,6 +1913,7 @@ export const ToolsDockView: React.FC = () => {
       if (addr) setWirelessAddr(addr);
       addToast("success", `Promoted to Wi-Fi: ${addr || "port 5555"}`);
       await refreshDevices();
+      if (addr) activateWirelessPanel(addr);
       await fetchSavedEndpoints();
     } catch (err) {
       addToast("error", `USB → Wi-Fi failed: ${String(err)}`);
@@ -1936,6 +1961,7 @@ export const ToolsDockView: React.FC = () => {
       const msg = await api.wirelessAdbConnect(addr);
       addToast("success", msg || `Connected to ${addr}`);
       await refreshDevices();
+      activateWirelessPanel(addr);
       await fetchSavedEndpoints();
     } catch (err) {
       addToast("error", `Connect failed: ${String(err)}`);
@@ -2008,6 +2034,7 @@ export const ToolsDockView: React.FC = () => {
       const msg = await api.reconnectWirelessEndpoint(addr);
       addToast("success", msg || `Reconnected ${addr}`);
       await refreshDevices();
+      activateWirelessPanel(addr);
     } catch (err) {
       addToast("error", `Reconnect failed: ${String(err)}`);
     } finally {

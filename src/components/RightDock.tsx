@@ -874,6 +874,75 @@ const DashboardDockView: React.FC = () => {
 };
 
 /* ---------------- PREVIEW VIEW ---------------- */
+const PREVIEW_CACHE_MAX = 40;
+const PREVIEW_PREFETCH_MAX_BYTES = 10 * 1024 * 1024;
+const previewCache = new Map<string, FilePreviewResponse>();
+const previewInflight = new Set<string>();
+
+function previewCacheKey(serial: string, path: string, useRoot: boolean): string {
+  return `${serial}|${path}|${useRoot ? "1" : "0"}`;
+}
+
+function getCachedPreview(key: string): FilePreviewResponse | undefined {
+  const hit = previewCache.get(key);
+  if (!hit) return undefined;
+  previewCache.delete(key);
+  previewCache.set(key, hit);
+  return hit;
+}
+
+function setCachedPreview(key: string, value: FilePreviewResponse): void {
+  if (previewCache.has(key)) {
+    previewCache.delete(key);
+  } else if (previewCache.size >= PREVIEW_CACHE_MAX) {
+    const oldestKey = previewCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      previewCache.delete(oldestKey);
+    }
+  }
+  previewCache.set(key, value);
+}
+
+function prefetchAdjacentPreviews(
+  serial: string,
+  currentPath: string,
+  useRoot: boolean
+): void {
+  const { panels, activePanelId } = useExplorerStore.getState();
+  const panel =
+    panels.find((p) => p.id === activePanelId && p.serial === serial) ??
+    panels.find((p) => p.serial === serial);
+  if (!panel) return;
+  const activeTab = panel.tabs.find((t) => t.id === panel.activeTabId);
+  if (!activeTab) return;
+
+  const files = activeTab.entries.filter((e) => !e.isDir);
+  const idx = files.findIndex((e) => e.path === currentPath);
+  if (idx === -1) return;
+
+  const neighbors = [files[idx + 1], files[idx - 1]].filter(
+    (entry): entry is NonNullable<typeof entry> =>
+      Boolean(entry) && entry.size <= PREVIEW_PREFETCH_MAX_BYTES
+  );
+
+  for (const neighbor of neighbors) {
+    const key = previewCacheKey(serial, neighbor.path, useRoot);
+    if (previewCache.has(key) || previewInflight.has(key)) continue;
+    previewInflight.add(key);
+    void api
+      .previewFile(serial, neighbor.path, useRoot)
+      .then((res) => {
+        setCachedPreview(key, res);
+      })
+      .catch(() => {
+        // Silent background prefetch failure
+      })
+      .finally(() => {
+        previewInflight.delete(key);
+      });
+  }
+}
+
 const PreviewDockView: React.FC = () => {
   const previewTarget = useExplorerStore((s) => s.previewTarget);
   const openFileOnHost = useExplorerStore((s) => s.openFileOnHost);
@@ -892,23 +961,53 @@ const PreviewDockView: React.FC = () => {
   useEffect(() => {
     if (!previewTarget) {
       setData(null);
+      setLoading(false);
+      setError(null);
       setEditing(false);
       setDraft("");
       return;
     }
-    let cancelled = false;
-    setLoading(true);
+    const key = previewCacheKey(
+      previewTarget.serial,
+      previewTarget.path,
+      previewTarget.useRoot
+    );
+    const cached = getCachedPreview(key);
     setError(null);
     setEditing(false);
+
+    if (cached) {
+      setData(cached);
+      setDraft(cached.content);
+      setLoading(false);
+      if (previewTarget.editMode && cached.kind === "text" && !cached.truncated) {
+        setEditing(true);
+      }
+      prefetchAdjacentPreviews(
+        previewTarget.serial,
+        previewTarget.path,
+        previewTarget.useRoot
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
     api
       .previewFile(previewTarget.serial, previewTarget.path, previewTarget.useRoot)
       .then((res) => {
+        setCachedPreview(key, res);
         if (!cancelled) {
           setData(res);
           setDraft(res.content);
           if (previewTarget.editMode && res.kind === "text" && !res.truncated) {
             setEditing(true);
           }
+          prefetchAdjacentPreviews(
+            previewTarget.serial,
+            previewTarget.path,
+            previewTarget.useRoot
+          );
         }
       })
       .catch((err) => {
@@ -945,12 +1044,21 @@ const PreviewDockView: React.FC = () => {
         draft,
         previewTarget.useRoot
       );
-      setData({
+      const updatedData: FilePreviewResponse = {
         ...data,
         content: draft,
         size: new TextEncoder().encode(draft).length,
         truncated: false,
-      });
+      };
+      setCachedPreview(
+        previewCacheKey(
+          previewTarget.serial,
+          previewTarget.path,
+          previewTarget.useRoot
+        ),
+        updatedData
+      );
+      setData(updatedData);
       setEditing(false);
       addToast("success", `Saved ${previewTarget.name} to device`);
       const lastSlash = previewTarget.path.lastIndexOf("/");

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -153,12 +153,22 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
   const filterInputRef = useRef<HTMLInputElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
   const newMenuRef = useRef<HTMLDivElement>(null);
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
+  const shiftAnchorRef = useRef<string | null>(null);
+  const typeAheadQueryRef = useRef("");
+  const lastTypedAtRef = useRef(0);
+  const typeAheadTimerRef = useRef<number | null>(null);
 
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState(tab.path);
   const [pathSuggestion, setPathSuggestion] = useState("");
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [typeAheadQuery, setTypeAheadQuery] = useState("");
+  const [typeAheadMatchInfo, setTypeAheadMatchInfo] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
   const [crumbMenu, setCrumbMenu] = useState<{
     x: number;
     y: number;
@@ -170,11 +180,31 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
     entry: FileEntry | null;
   } | null>(null);
 
+  const clearTypeAhead = useCallback(() => {
+    if (typeAheadTimerRef.current !== null) {
+      window.clearTimeout(typeAheadTimerRef.current);
+      typeAheadTimerRef.current = null;
+    }
+    typeAheadQueryRef.current = "";
+    setTypeAheadQuery("");
+    setTypeAheadMatchInfo(null);
+  }, []);
+
   useEffect(() => {
     setPathDraft(tab.path);
     setEditingPath(false);
     setPathSuggestion("");
-  }, [tab.path, tab.id]);
+    shiftAnchorRef.current = null;
+    clearTypeAhead();
+  }, [tab.path, tab.id, clearTypeAhead]);
+
+  useEffect(() => {
+    return () => {
+      if (typeAheadTimerRef.current !== null) {
+        window.clearTimeout(typeAheadTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (focusFilterTick > 0 && activePanelId === panel.id) {
@@ -317,6 +347,326 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
     [selectedItems]
   );
 
+  const visibleSelectedCount = useMemo(
+    () => visibleEntries.reduce((n, e) => n + (selectedSet.has(e.path) ? 1 : 0), 0),
+    [visibleEntries, selectedSet]
+  );
+
+  const allVisibleSelected =
+    visibleEntries.length > 0 && visibleSelectedCount === visibleEntries.length;
+  const someVisibleSelected =
+    visibleSelectedCount > 0 && visibleSelectedCount < visibleEntries.length;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectAllVisible = () => {
+    shiftAnchorRef.current = null;
+    if (allVisibleSelected) {
+      setSelection(panel.id, tab.id, [], null);
+    } else {
+      const allPaths = visibleEntries.map((e) => e.path);
+      setSelection(
+        panel.id,
+        tab.id,
+        allPaths,
+        allPaths[allPaths.length - 1] ?? null
+      );
+    }
+  };
+
+  const toggleRowCheckbox = (entry: FileEntry) => {
+    shiftAnchorRef.current = null;
+    const next = selectedSet.has(entry.path)
+      ? tab.selectedPaths.filter((p) => p !== entry.path)
+      : [...tab.selectedPaths, entry.path];
+    setSelection(panel.id, tab.id, next, entry.path);
+  };
+
+  const syncLivePreview = useCallback(
+    (entry: FileEntry) => {
+      if (entry.isDir) return;
+      if (useExplorerStore.getState().rightDock === "preview") {
+        openPreview({
+          serial: panel.serial,
+          path: entry.path,
+          name: entry.name,
+          useRoot: panel.useRoot,
+        });
+      }
+    },
+    [openPreview, panel.serial, panel.useRoot]
+  );
+
+  useEffect(() => {
+    if (activePanelId !== panel.id) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (inInput || editingPath) return;
+
+      const state = useExplorerStore.getState();
+      if (state.rightDock && state.dockFullWidth) return;
+
+      const anyModalOpen = Boolean(
+        state.deviceChooserOpen ||
+          state.permissionLintOpen ||
+          state.commandPaletteOpen ||
+          state.aboutModalOpen ||
+          state.bookmarkModal ||
+          state.conflictModal ||
+          state.batchRenameModal ||
+          state.copyToFolderModal ||
+          state.chmodModal.open ||
+          state.promptModal ||
+          state.confirmModal
+      );
+      const inMirrorStage = Boolean(
+        target?.closest('[data-mirror-stage="true"]')
+      );
+      if (anyModalOpen || inMirrorStage) return;
+
+      const ctrl = e.ctrlKey || e.metaKey;
+
+      // Ctrl/Cmd + A: select all visible entries
+      if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        shiftAnchorRef.current = null;
+        const allPaths = visibleEntries.map((x) => x.path);
+        setSelection(
+          panel.id,
+          tab.id,
+          allPaths,
+          allPaths[allPaths.length - 1] ?? null
+        );
+        return;
+      }
+
+      // Escape cascade: type-ahead -> filter -> selection
+      if (e.key === "Escape") {
+        if (typeAheadQueryRef.current) {
+          e.preventDefault();
+          clearTypeAhead();
+          return;
+        }
+        if (tab.filter) {
+          e.preventDefault();
+          setFilter(panel.id, tab.id, "");
+          return;
+        }
+        if (tab.selectedPaths.length > 0) {
+          e.preventDefault();
+          shiftAnchorRef.current = null;
+          setSelection(panel.id, tab.id, [], null);
+          return;
+        }
+        return;
+      }
+
+      // Enter: open single selected folder or file
+      if (e.key === "Enter" && !ctrl && !e.altKey && !e.shiftKey) {
+        if (selectedItems.length === 1) {
+          e.preventDefault();
+          const item = selectedItems[0];
+          if (item.isDir) {
+            void navigateTab(panel.id, tab.id, item.path, {
+              pushHistory: true,
+            });
+          } else {
+            void openFileOnHost(panel.serial, item.path, panel.useRoot);
+          }
+        }
+        return;
+      }
+
+      // ArrowUp / ArrowDown / Home / End navigation
+      if (
+        (e.key === "ArrowDown" ||
+          e.key === "ArrowUp" ||
+          e.key === "Home" ||
+          e.key === "End") &&
+        !ctrl &&
+        !e.altKey
+      ) {
+        if (visibleEntries.length === 0) return;
+        e.preventDefault();
+        clearTypeAhead();
+
+        let curIdx = tab.lastClickedPath
+          ? visibleEntries.findIndex((x) => x.path === tab.lastClickedPath)
+          : -1;
+        if (curIdx < 0 && tab.selectedPaths.length > 0) {
+          for (let i = tab.selectedPaths.length - 1; i >= 0; i -= 1) {
+            const found = visibleEntries.findIndex(
+              (x) => x.path === tab.selectedPaths[i]
+            );
+            if (found >= 0) {
+              curIdx = found;
+              break;
+            }
+          }
+        }
+
+        let nextIdx: number;
+        if (e.key === "Home") {
+          nextIdx = 0;
+        } else if (e.key === "End") {
+          nextIdx = visibleEntries.length - 1;
+        } else if (e.key === "ArrowDown") {
+          nextIdx =
+            curIdx < 0 ? 0 : Math.min(visibleEntries.length - 1, curIdx + 1);
+        } else {
+          nextIdx =
+            curIdx < 0 ? visibleEntries.length - 1 : Math.max(0, curIdx - 1);
+        }
+
+        const nextEntry = visibleEntries[nextIdx];
+        if (!nextEntry) return;
+
+        if (e.shiftKey) {
+          let anchorPath = shiftAnchorRef.current;
+          let anchorIdx = anchorPath
+            ? visibleEntries.findIndex((x) => x.path === anchorPath)
+            : -1;
+          if (anchorIdx < 0) {
+            anchorIdx = curIdx >= 0 ? curIdx : nextIdx;
+            anchorPath = visibleEntries[anchorIdx].path;
+            shiftAnchorRef.current = anchorPath;
+          }
+          const [start, end] =
+            anchorIdx < nextIdx ? [anchorIdx, nextIdx] : [nextIdx, anchorIdx];
+          const range = visibleEntries.slice(start, end + 1).map((x) => x.path);
+          setSelection(panel.id, tab.id, range, nextEntry.path);
+        } else {
+          shiftAnchorRef.current = null;
+          setSelection(panel.id, tab.id, [nextEntry.path], nextEntry.path);
+          syncLivePreview(nextEntry);
+        }
+
+        rowVirtualizer.scrollToIndex(nextIdx + (hasParentRow ? 1 : 0), {
+          align: "auto",
+        });
+        return;
+      }
+
+      // Type-ahead file locate
+      if (e.key.length === 1 && !ctrl && !e.altKey) {
+        const now = Date.now();
+        const prevTypedAt = lastTypedAtRef.current;
+        const prevQuery = typeAheadQueryRef.current;
+
+        if (e.key === " ") {
+          if (prevQuery.length === 0 || now - prevTypedAt >= 1000) {
+            return;
+          }
+        }
+
+        if (visibleEntries.length === 0) return;
+
+        e.preventDefault();
+        lastTypedAtRef.current = now;
+        (
+          window as unknown as { __deLastTypeAheadMs?: number }
+        ).__deLastTypeAheadMs = now;
+
+        const charLower = e.key.toLowerCase();
+        const expired = now - prevTypedAt > 1100;
+        const isRepeatSingleChar =
+          !expired && prevQuery.length === 1 && prevQuery === charLower;
+
+        const nextQuery = isRepeatSingleChar
+          ? charLower
+          : (expired ? "" : prevQuery) + charLower;
+
+        const findMatches = (q: string): number[] => {
+          const prefixIndices: number[] = [];
+          const subIndices: number[] = [];
+          for (let i = 0; i < visibleEntries.length; i += 1) {
+            const lowerName = visibleEntries[i].name.toLowerCase();
+            if (lowerName.startsWith(q)) {
+              prefixIndices.push(i);
+            } else if (lowerName.includes(q)) {
+              subIndices.push(i);
+            }
+          }
+          return prefixIndices.length > 0 ? prefixIndices : subIndices;
+        };
+
+        const matches = findMatches(nextQuery);
+        typeAheadQueryRef.current = nextQuery;
+        setTypeAheadQuery(nextQuery);
+
+        if (typeAheadTimerRef.current !== null) {
+          window.clearTimeout(typeAheadTimerRef.current);
+        }
+        typeAheadTimerRef.current = window.setTimeout(() => {
+          clearTypeAhead();
+        }, 1100);
+
+        if (matches.length === 0) {
+          setTypeAheadMatchInfo({ current: 0, total: 0 });
+          return;
+        }
+
+        let matchPos = 0;
+        if (isRepeatSingleChar && tab.selectedPaths.length === 1) {
+          const currentSelectedIdx = visibleEntries.findIndex(
+            (x) => x.path === tab.selectedPaths[0]
+          );
+          const posInMatches = matches.indexOf(currentSelectedIdx);
+          if (posInMatches >= 0) {
+            matchPos = (posInMatches + 1) % matches.length;
+          }
+        }
+
+        const entryIdx = matches[matchPos];
+        const matchedEntry = visibleEntries[entryIdx];
+        setTypeAheadMatchInfo({ current: matchPos + 1, total: matches.length });
+
+        if (matchedEntry) {
+          shiftAnchorRef.current = null;
+          setSelection(panel.id, tab.id, [matchedEntry.path], matchedEntry.path);
+          rowVirtualizer.scrollToIndex(entryIdx + (hasParentRow ? 1 : 0), {
+            align: "auto",
+          });
+          syncLivePreview(matchedEntry);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activePanelId,
+    panel.id,
+    panel.serial,
+    panel.useRoot,
+    tab.id,
+    tab.filter,
+    tab.selectedPaths,
+    tab.lastClickedPath,
+    editingPath,
+    visibleEntries,
+    selectedItems,
+    hasParentRow,
+    rowVirtualizer,
+    setSelection,
+    setFilter,
+    navigateTab,
+    openFileOnHost,
+    clearTypeAhead,
+    syncLivePreview,
+  ]);
+
   const cutPathSet = useMemo(() => {
     if (clipboard?.mode !== "cut" || clipboard.sourceSerial !== panel.serial) {
       return null;
@@ -353,12 +703,14 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
       }
     }
     if (e.ctrlKey || e.metaKey) {
+      shiftAnchorRef.current = null;
       const next = selectedSet.has(entry.path)
         ? tab.selectedPaths.filter((p) => p !== entry.path)
         : [...tab.selectedPaths, entry.path];
       setSelection(panel.id, tab.id, next, entry.path);
       return;
     }
+    shiftAnchorRef.current = null;
     setSelection(panel.id, tab.id, [entry.path], entry.path);
   };
 
@@ -422,7 +774,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
   const menuH = 490;
 
   const tableGrid =
-    "grid grid-cols-[minmax(140px,1fr)_80px_112px] @[420px]:grid-cols-[minmax(160px,1fr)_68px_82px_116px] @[520px]:grid-cols-[minmax(180px,1fr)_72px_86px_96px_124px]";
+    "grid grid-cols-[28px_minmax(140px,1fr)_80px_112px] @[420px]:grid-cols-[28px_minmax(160px,1fr)_68px_82px_116px] @[520px]:grid-cols-[28px_minmax(180px,1fr)_72px_86px_96px_124px]";
   const previewableFile =
     selectedItems.length === 1 && !selectedItems[0].isDir
       ? selectedItems[0]
@@ -430,7 +782,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
 
   return (
     <div
-      className="@container flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-[#09090b] overflow-hidden"
+      className="@container relative flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-[#09090b] overflow-hidden"
       onDragOver={(e) => {
         if (currentDragPayload) e.preventDefault();
       }}
@@ -658,10 +1010,87 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
         </button>
       </div>
 
+      {/* Contextual Multi-Select Action Bar */}
+      {selectedItems.length > 0 && (
+        <div className="h-8 shrink-0 bg-indigo-500/[0.07] border-b border-indigo-500/20 px-3 flex items-center justify-between gap-2 select-none">
+          <div className="flex items-center gap-2 min-w-0 text-xs text-indigo-950 dark:text-indigo-200 tabular-nums truncate">
+            <span className="font-semibold">
+              {selectedItems.length} selected
+            </span>
+            {selectedBytes > 0 && (
+              <span className="text-indigo-700/80 dark:text-indigo-300/80">
+                · {formatBytes(selectedBytes)}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void downloadSelection(panel.id, tab.id)}
+              className="h-6 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors cursor-pointer"
+              title="Download selected items to PC"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download ({selectedItems.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => copySelection(panel.id, tab.id)}
+              className="h-6 px-2 rounded-md text-xs font-medium inline-flex items-center gap-1 text-zinc-700 dark:text-zinc-200 hover:bg-indigo-500/15 hover:text-indigo-700 dark:hover:text-indigo-200 transition-colors cursor-pointer"
+              title="Copy (Ctrl+C)"
+            >
+              <Copy className="w-3 h-3" />
+              <span className="hidden @[480px]:inline">Copy</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => cutSelection(panel.id, tab.id)}
+              className="h-6 px-2 rounded-md text-xs font-medium inline-flex items-center gap-1 text-zinc-700 dark:text-zinc-200 hover:bg-indigo-500/15 hover:text-indigo-700 dark:hover:text-indigo-200 transition-colors cursor-pointer"
+              title="Cut (Ctrl+X)"
+            >
+              <Scissors className="w-3 h-3" />
+              <span className="hidden @[480px]:inline">Cut</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => deleteSelection(panel.id, tab.id)}
+              className="h-6 px-2 rounded-md text-xs font-medium inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition-colors cursor-pointer"
+              title="Delete (Del)"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span className="hidden @[480px]:inline">Delete</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                shiftAnchorRef.current = null;
+                setSelection(panel.id, tab.id, [], null);
+              }}
+              className="w-6 h-6 rounded-md inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-indigo-500/15 transition-colors cursor-pointer"
+              title="Clear selection (Esc)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Column Headers */}
       <div
         className={`h-7 shrink-0 ${tableGrid} items-center px-3 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 bg-zinc-50/90 dark:bg-[#111114] border-b border-zinc-200 dark:border-zinc-800/90 select-none`}
       >
+        <div className="flex items-center justify-center">
+          <input
+            ref={selectAllCheckboxRef}
+            type="checkbox"
+            checked={allVisibleSelected}
+            disabled={visibleEntries.length === 0}
+            onChange={toggleSelectAllVisible}
+            aria-label="Select all visible items"
+            title={allVisibleSelected ? "Deselect all" : "Select all (Ctrl+A)"}
+            className="w-3.5 h-3.5 rounded border-zinc-300 dark:border-zinc-600 accent-indigo-600 cursor-pointer disabled:opacity-30"
+          />
+        </div>
         <button
           type="button"
           onClick={() => setSort(panel.id, tab.id, "name")}
@@ -767,6 +1196,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                         : "hover:bg-zinc-100 dark:hover:bg-zinc-900/80 text-zinc-500"
                     }`}
                   >
+                    <span />
                     <div className="flex items-center gap-2 font-medium">
                       <FolderUp className="w-4 h-4 text-zinc-400" />
                       <span>..</span>
@@ -825,7 +1255,7 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                     height: `${vRow.size}px`,
                     transform: `translateY(${vRow.start}px)`,
                   }}
-                  className={`${tableGrid} items-center px-3 text-xs cursor-default transition-colors ${
+                  className={`group ${tableGrid} items-center px-3 text-xs cursor-default transition-colors ${
                     isDropOver
                       ? "bg-indigo-500/25 ring-1 ring-inset ring-indigo-500"
                       : isSelected
@@ -835,6 +1265,30 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                       : "hover:bg-zinc-100/80 dark:hover:bg-zinc-900/70 text-zinc-800 dark:text-zinc-200"
                   } ${isCut ? "opacity-45" : ""}`}
                 >
+                  <div
+                    className="flex items-center justify-center"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleRowCheckbox(entry);
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => {}}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleRowCheckbox(entry);
+                      }}
+                      aria-label={`Select ${entry.name}`}
+                      className={`w-3.5 h-3.5 rounded border-zinc-300 dark:border-zinc-600 accent-indigo-600 cursor-pointer transition-opacity ${
+                        isSelected || selectedItems.length > 0
+                          ? "opacity-100"
+                          : "opacity-0 group-hover:opacity-100"
+                      }`}
+                    />
+                  </div>
                   <div className="flex items-center gap-2 min-w-0 pr-2">
                     {renderFileIcon(entry)}
                     <span className="truncate">
@@ -866,6 +1320,36 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
           </div>
         )}
       </div>
+
+      {/* Floating Type-Ahead HUD Pill */}
+      {typeAheadQuery && (
+        <div className="absolute bottom-8 right-3 z-30 flex items-center gap-2 px-2.5 py-1 rounded-full bg-zinc-900/92 dark:bg-zinc-800/95 text-zinc-100 border border-indigo-500/40 shadow-lg backdrop-blur-md text-xs animate-fade-in">
+          <Search className="w-3 h-3 text-indigo-400 shrink-0" />
+          <span className="text-zinc-400">Locate:</span>
+          <span className="font-mono font-medium text-white">
+            &quot;{typeAheadQuery}&quot;
+          </span>
+          {typeAheadMatchInfo && (
+            <span
+              className={`font-mono text-[11px] tabular-nums ${
+                typeAheadMatchInfo.total === 0
+                  ? "text-rose-400"
+                  : "text-indigo-300"
+              }`}
+            >
+              {typeAheadMatchInfo.current}/{typeAheadMatchInfo.total}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={clearTypeAhead}
+            className="ml-0.5 p-0.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            title="Clear locate query (Esc)"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
 
       {/* Compact Footer Bar (h-6, 24px) */}
       <div className="h-6 shrink-0 flex items-center justify-between gap-2 px-3 text-[11px] text-zinc-500 dark:text-zinc-400 bg-zinc-50 dark:bg-[#111114] border-t border-zinc-200 dark:border-zinc-800/90 tabular-nums select-none">
@@ -1052,9 +1536,39 @@ export const FilePane: React.FC<{ panel: PanelState; tab: TabState }> = ({
                 />
               )}
 
+              {selectedItems.length === 1 &&
+                !contextMenu.entry.isDir &&
+                getExt(contextMenu.entry.name) === "apk" && (
+                  <MenuItem
+                    icon={<Package className="w-3.5 h-3.5 text-emerald-500" />}
+                    label="Install APK on Device"
+                    accent
+                    onClick={() => {
+                      const apkEntry = contextMenu.entry!;
+                      setContextMenu(null);
+                      addToast("info", `Installing ${apkEntry.name}...`);
+                      void api
+                        .installRemoteApk(panel.serial, apkEntry.path)
+                        .then(() => {
+                          addToast("success", `Installed ${apkEntry.name}`);
+                        })
+                        .catch((err) => {
+                          addToast(
+                            "error",
+                            `APK install failed: ${String(err)}`
+                          );
+                        });
+                    }}
+                  />
+                )}
+
               <MenuItem
                 icon={<Download className="w-3.5 h-3.5" />}
-                label="Save to PC..."
+                label={
+                  selectedItems.length > 1
+                    ? `Download ${selectedItems.length} items to PC...`
+                    : "Save to PC..."
+                }
                 onClick={() => {
                   void downloadSelection(panel.id, tab.id);
                   setContextMenu(null);
@@ -1280,14 +1794,17 @@ const MenuItem: React.FC<{
   label: string;
   shortcut?: string;
   danger?: boolean;
+  accent?: boolean;
   onClick: () => void;
-}> = ({ icon, label, shortcut, danger, onClick }) => (
+}> = ({ icon, label, shortcut, danger, accent, onClick }) => (
   <button
     type="button"
     onClick={onClick}
     className={`w-full text-left px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
       danger
         ? "text-rose-500 hover:bg-rose-500/10"
+        : accent
+        ? "font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-500/[0.06] hover:bg-emerald-500/15"
         : "text-zinc-700 dark:text-zinc-200 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-indigo-400"
     }`}
   >

@@ -889,20 +889,23 @@ pub async fn preview_file(
         .unwrap_or("")
         .to_lowercase();
 
-    let stat_size = sync::stat_sync(&serial, &remote_path)
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, s, _)| s)
-        .unwrap_or(0);
-
     if let Some(mime) = image_mime_for_ext(&ext) {
         let max_image_bytes = 10 * 1024 * 1024;
         let (bytes, truncated) =
             pull_preview_bytes(&serial, &remote_path, max_image_bytes, use_root)
                 .await
                 .map_err(String::from)?;
-        let size = stat_size.max(bytes.len() as u64);
+        let size = if truncated {
+            sync::stat_sync(&serial, &remote_path)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, s, _)| s)
+                .unwrap_or(0)
+                .max(bytes.len() as u64)
+        } else {
+            bytes.len() as u64
+        };
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         return Ok(FilePreviewResponse {
             kind: FilePreviewKind::Image,
@@ -917,7 +920,17 @@ pub async fn preview_file(
     let (bytes, truncated) = pull_preview_bytes(&serial, &remote_path, max_text_bytes, use_root)
         .await
         .map_err(String::from)?;
-    let size = stat_size.max(bytes.len() as u64);
+    let size = if truncated {
+        sync::stat_sync(&serial, &remote_path)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, s, _)| s)
+            .unwrap_or(0)
+            .max(bytes.len() as u64)
+    } else {
+        bytes.len() as u64
+    };
 
     let looks_binary = bytes.iter().take(8192).any(|&b| b == 0);
     if !looks_binary {
@@ -1034,6 +1047,24 @@ pub async fn install_xapk(
 
     tauri::async_runtime::spawn(async move {
         apk::run_install_xapk(app, tasks_clone, tid, serial, local_path).await;
+    });
+
+    Ok(task_id)
+}
+
+#[tauri::command]
+pub async fn install_remote_apk(
+    app: AppHandle,
+    tasks: State<'_, TaskManager>,
+    serial: String,
+    remote_path: String,
+) -> Result<String, String> {
+    let task_id = Uuid::new_v4().to_string();
+    let tasks_clone = tasks.inner().clone();
+    let tid = task_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        apk::run_install_remote_apk(app, tasks_clone, tid, serial, remote_path).await;
     });
 
     Ok(task_id)

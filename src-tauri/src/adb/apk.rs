@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::adb::protocol::{open_exec_stream, read_to_end_graceful, run_exec_bytes};
-use crate::adb::shell::create_folder;
+use crate::adb::shell::{create_folder, shell_escape};
 use crate::adb::sync::push_file_sync;
 use crate::error::{AppError, AppResult};
 use crate::tasks::{ProgressReporter, TaskManager};
@@ -57,6 +57,75 @@ pub async fn run_install_apk(
     }
 
     tasks.finish_task(&task_id).await;
+}
+
+pub async fn run_install_remote_apk(
+    app: AppHandle,
+    tasks: TaskManager,
+    task_id: String,
+    serial: String,
+    remote_path: String,
+) {
+    let file_name = remote_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&remote_path)
+        .to_string();
+
+    let cancel_token = tasks.register_task(&task_id).await;
+    let mut reporter = ProgressReporter::new(
+        app,
+        task_id.clone(),
+        format!("Installing {}", file_name),
+        1,
+        1,
+    );
+    reporter.current_item = file_name;
+    reporter.emit_running(true);
+
+    let res = install_remote_apk_inner(&serial, &remote_path, &cancel_token).await;
+
+    match res {
+        Ok(()) => {
+            reporter.bytes_done = 1;
+            reporter.items_done = 1;
+            reporter.emit_completed();
+        }
+        Err(AppError::Cancelled) => reporter.emit_cancelled(),
+        Err(e) => reporter.emit_error(e.to_string()),
+    }
+
+    tasks.finish_task(&task_id).await;
+}
+
+async fn install_remote_apk_inner(
+    serial: &str,
+    remote_path: &str,
+    cancel_token: &CancellationToken,
+) -> AppResult<()> {
+    let escaped = shell_escape(remote_path);
+    let cmd = format!("cmd package install -r {} 2>&1", escaped);
+    let out_bytes = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+        res = run_exec_bytes(serial, &cmd) => res?,
+    };
+    let out = String::from_utf8_lossy(&out_bytes);
+    if verify_pm_success(&out, "Remote APK installation").is_ok() {
+        return Ok(());
+    }
+    if out.to_ascii_lowercase().contains("not found") {
+        let fallback_cmd = format!("pm install -r {} 2>&1", escaped);
+        let fallback_bytes = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = run_exec_bytes(serial, &fallback_cmd) => res?,
+        };
+        let fallback_out = String::from_utf8_lossy(&fallback_bytes);
+        return verify_pm_success(&fallback_out, "Remote APK installation");
+    }
+    verify_pm_success(&out, "Remote APK installation")
 }
 
 pub async fn run_install_xapk(
@@ -333,20 +402,44 @@ fn extract_xapk_safely(
     Ok((apks, obbs, package_name))
 }
 
-/// Stream a single `.apk` directly into `cmd package install -r -S <size>` over binary-clean `exec:`.
+/// Stream a single `.apk` directly into `cmd package install -r -S <size>` over binary-clean `exec:`,
+/// automatically retrying once with `pm install -r -S <size>` on ROMs without `/system/bin/cmd`.
 async fn install_single_apk_stream<F>(
     serial: &str,
     local_path: &Path,
     cancel_token: &CancellationToken,
-    on_progress: F,
+    mut on_progress: F,
 ) -> AppResult<()>
 where
     F: FnMut(u64),
 {
     let file_size = tokio::fs::metadata(local_path).await?.len();
     let cmd = format!("cmd package install -r -S {} 2>&1", file_size);
-    let out = stream_file_to_exec(serial, &cmd, local_path, file_size, cancel_token, on_progress)
+    let out = stream_file_to_exec(
+        serial,
+        &cmd,
+        local_path,
+        file_size,
+        cancel_token,
+        &mut on_progress,
+    )
+    .await?;
+    if verify_pm_success(&out, "APK installation").is_ok() {
+        return Ok(());
+    }
+    if out.to_ascii_lowercase().contains("not found") {
+        let fallback_cmd = format!("pm install -r -S {} 2>&1", file_size);
+        let fallback_out = stream_file_to_exec(
+            serial,
+            &fallback_cmd,
+            local_path,
+            file_size,
+            cancel_token,
+            &mut on_progress,
+        )
         .await?;
+        return verify_pm_success(&fallback_out, "APK installation");
+    }
     verify_pm_success(&out, "APK installation")
 }
 

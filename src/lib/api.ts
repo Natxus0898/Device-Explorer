@@ -166,6 +166,9 @@ export const api = {
   installXapk: (serial: string, localPath: string) =>
     invoke<string>("install_xapk", { serial, localPath }),
 
+  installRemoteApk: (serial: string, remotePath: string) =>
+    invoke<string>("install_remote_apk", { serial, remotePath }),
+
   // Dashboard, Search, Lint
   getDashboardInfo: (serial: string) =>
     invoke<DashboardInfo>("get_dashboard_info", { serial }),

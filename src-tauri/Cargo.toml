@@ -1,6 +1,6 @@
 [package]
 name = "device-explorer"
-version = "1.4.0"
+version = "1.5.0"
 description = "Lightning-fast lightweight Android ADB Device Explorer"
 authors = ["Natxus0898"]
 license = "MIT"
